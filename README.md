@@ -24,6 +24,9 @@
 | 8 | **Tedarikçi Skor Kartı** / *Supplier Scorecard* | [`ExcelFlux_10_Tedarikci_Skoru.xlsx`](templates/ExcelFlux_10_Tedarikci_Skoru.xlsx) | [Kılavuz & Örnek](https://excelflux.com/tr/dosyalar/10-tedarikci-skoru/) | [Guide & Sample](https://excelflux.com/en/workbooks/10-tedarikci-skoru/) |
 | 9 | **Fazla Mesai Hesabı (4857 İş Kanunu)** / *Overtime Calculator* | [`excelflux-fazla-mesai-hesabi.xlsx`](templates/excelflux-fazla-mesai-hesabi.xlsx) | [Tüm Dosyalar](https://excelflux.com/tr/dosyalar/) | [All Workbooks](https://excelflux.com/en/workbooks/) |
 | 10 | **İSG Risk Değerlendirmesi ve Aksiyon Takibi** / *Risk Assessment* | [`ISG-01_Risk_Degerlendirmesi_Aksiyon_Takibi.xlsx`](templates/ISG-01_Risk_Degerlendirmesi_Aksiyon_Takibi.xlsx) | [Kılavuz & Örnek](https://excelflux.com/tr/dosyalar/risk-degerlendirmesi-ve-aksiyon-takibi/) | [Guide & Sample](https://excelflux.com/en/workbooks/risk-assessment-and-action-tracker/) |
+| 11 | **Kıdem, İhbar & Yıllık İzin Tazminatı (2022–2026 Tavanlı)** / *Severance, Notice & Leave Pay* | [`excelflux-kidem-ihbar-tazminati.xlsx`](templates/excelflux-kidem-ihbar-tazminati.xlsx) | [Kılavuz & Örnek](https://excelflux.com/tr/dosyalar/kidem-ihbar-tazminati-hesaplama/) | [Guide & Sample](https://excelflux.com/en/workbooks/severance-notice-pay-calculator/) |
+| 12 | **Brütten Nete Maaş & İşveren Maliyeti (4A/SGDP · 2022–2026)** / *Gross-to-Net Payroll* | [`excelflux-brutten-nete-maas-isveren-maliyeti.xlsx`](templates/excelflux-brutten-nete-maas-isveren-maliyeti.xlsx) | [Kılavuz & Örnek](https://excelflux.com/tr/dosyalar/brutten-nete-maas-hesaplama/) | [Guide & Sample](https://excelflux.com/en/workbooks/gross-to-net-salary-calculator/) |
+| 13 | **Memur Maaş Hesaplama (657 DMK · 49 Ünvan · 81 İl · 2022–2026 KBS)** / *Civil Servant Salary* | [`excelflux-memur-maas-hesaplama.xlsx`](templates/excelflux-memur-maas-hesaplama.xlsx) | [Kılavuz & Örnek](https://excelflux.com/tr/dosyalar/memur-maas-hesaplama/) | [Guide & Sample](https://excelflux.com/en/workbooks/civil-servant-salary-calculator/) |
 
 ---
 
@@ -40,3 +43,7 @@
 ## License
 
 All templates in this repository are released under the **MIT License** — free to use, edit, and share for personal or commercial workflows.
+
+## Otomatik Yasal Parametre Güncelleme (`scripts/excelflux-yasal-sync.py`)
+
+İK & Bordro şablonları (`2022–2026` tarihçeli), Ocak ve Temmuz dönemlerinde resmi kaynaklardan (HMB, ÇSGB, GİB) memur katsayıları, kıdem tavanı, brüt asgari ücret ve gelir vergisi dilimlerini doğrulayarak güncelleyen [`scripts/excelflux-yasal-sync.py`](scripts/excelflux-yasal-sync.py) motoruyla senkronize tutulur.
