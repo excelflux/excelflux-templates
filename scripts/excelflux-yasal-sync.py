@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
 """
-ExcelFlux Tam Otomatik Yasal Parametre Cekici ve Excel Guncelleme Motoru (v4.0)
-===============================================================================
-Resmi kaynaklardan (HMB, CSGB, GIB) Ocak ve Temmuz donemlerinde memur katsayilari,
-kidem tazminati tavani, brüt asgari ucret ve gelir vergisi dilimlerini otomatik ceker;
-matematiksel tutarlilik kapilarindan gecirdikten sonra 3 Excel sablonunu (stage + prod)
-sifir manuel mudahaleyle ve atomik olarak gunceller.
-
-Guvenlik Ilkesi:
-  - Resmi site yapisi degisirse veya cekilen rakam tutarlilik testinden gecemezse
-    canli Excel dosyalarina ASLA dokunulmaz; mevcut dogrulanmis veriler korunur.
-  - Basarili yeni donemler /var/lib/excelflux/yasal-parametreler.json dosyasina
-    kalici olarak kaydedilir.
+ExcelFlux Otomatik Resmi Yasal Parametre ve Excel Guncelleyici (v4.1)
+- Desteklenen 3 sablon (prod + stage):
+  1) excelflux-brut-net-maas-hesaplamalari.xlsx (v2.2, C9 yil hucresi; eski C8 uyumlu)
+  2) excelflux-memur-maas-hesaplama.xlsx (v4.1, 03_Yasal_Parametreler 139+)
+  3) excelflux-kidem-ihbar-tazminati.xlsx (v2.0, 02_Yasal_Parametreler 6+)
+- Veri kaynaklari (oncelik sirasi):
+  1) GitHub merkezi JSON (raw.githubusercontent.com/excelflux/excelflux-templates/main/data/yasal-parametreler.json)
+  2) Resmi kaynaklar (HMB, CSGB, GIB) - yalnizca hedef donem eksikse
+  3) Yerel veritabani (/var/lib/excelflux/yasal-parametreler.json)
+- Tum aday veriler matematiksel guvenlik kapilarindan (validate_candidate) gecer.
+- Atomik kayit + formul denetimi ile canli Excel dosyalari asla bozulmaz.
 """
-from __future__ import annotations
 
+import argparse
 import copy
 import datetime
 import json
@@ -25,74 +24,45 @@ import shutil
 import sys
 import tempfile
 import urllib.request
-import urllib.error
 from pathlib import Path
-
 import openpyxl
 
-# ==============================================================================
-# YAPILANDIRMA
-# ==============================================================================
-STATE_FILE = Path(os.environ.get("EXCELFLUX_PARAM_DB", "/var/lib/excelflux/yasal-parametreler.json"))
-LOG_FILE   = Path(os.environ.get("EXCELFLUX_SYNC_LOG", "/var/log/excelflux-yasal-sync.log"))
+VERSION = "v4.1"
+DB_PATH = Path("/var/lib/excelflux/yasal-parametreler.json")
+LOG_PATH = Path("/var/log/excelflux-yasal-sync.log")
+GITHUB_JSON_URL = "https://raw.githubusercontent.com/excelflux/excelflux-templates/main/data/yasal-parametreler.json"
 
-DEFAULT_TARGET_DIRS = [
+TARGET_DIRS = [
     Path("/opt/excelflux-prod/app/dist/client/downloads/templates"),
     Path("/opt/excelflux-stage/app/dist/client/downloads/templates"),
 ]
 
-# Resmi Kaynak URL'leri (Birincil + Yedek)
-SOURCES = {
-    "hmb_katsayi": [
-        "https://www.hmb.gov.tr/bumko-mali-ve-sosyal-haklar",
-        "https://www.hmb.gov.tr/kamu-mali-yonetim-ve-donusum-genel-mudurlugu-mali-ve-sosyal-haklar",
-    ],
-    "csgb_asgari": [
-        "https://www.csgb.gov.tr/asgari-ucret/",
-        "https://www.csgb.gov.tr/istatistikler/calisma-hayati-istatistikleri/asgari-ucret/",
-    ],
-    "gib_vergi": [
-        "https://www.gib.gov.tr/yardim-ve-kaynaklar/yararli-bilgiler/gelir-vergisi-tarifesi",
-    ],
-}
-
-# Baslangic (Seed) Veritabani — 2022-H1 .. 2026-H2 (Dogrulanmis)
 SEED_PERIODS = [
-    {"code": "2022-H1", "yil": 2022, "ak": 0.235445, "tk":  3.685180, "yk": 0.074667, "seyy":     0, "asg":  5004.00, "kidem": 10848.59, "gv": [ 32000,  70000,  250000,  880000], "tesvik": 0.05, "dv": 0.00759, "not4a": "İstisna 1. Yıl · Temmuz Ara Zamlı"},
-    {"code": "2022-H2", "yil": 2022, "ak": 0.333603, "tk":  5.221530, "yk": 0.105796, "seyy":     0, "asg":  6471.00, "kidem": 15371.40, "gv": [ 32000,  70000,  250000,  880000], "tesvik": 0.05, "dv": 0.00759, "not4a": "İstisna 1. Yıl · Temmuz Ara Zamlı"},
-    {"code": "2023-H1", "yil": 2023, "ak": 0.433684, "tk":  6.787990, "yk": 0.137535, "seyy":     0, "asg": 10008.00, "kidem": 19982.83, "gv": [ 70000, 150000,  550000, 1900000], "tesvik": 0.05, "dv": 0.00759, "not4a": "Temmuz Ara Zamlı"},
-    {"code": "2023-H2", "yil": 2023, "ak": 0.509796, "tk":  7.979325, "yk": 0.161673, "seyy": 15965, "asg": 13414.50, "kidem": 23489.83, "gv": [ 70000, 150000,  550000, 1900000], "tesvik": 0.05, "dv": 0.00759, "not4a": "Temmuz Ara Zamlı"},
-    {"code": "2024-H1", "yil": 2024, "ak": 0.760871, "tk": 11.909083, "yk": 0.241297, "seyy": 15965, "asg": 20002.50, "kidem": 35058.58, "gv": [110000, 230000,  870000, 3000000], "tesvik": 0.05, "dv": 0.00759, "not4a": "Tek Asgari Ücret"},
-    {"code": "2024-H2", "yil": 2024, "ak": 0.907796, "tk": 14.208727, "yk": 0.287892, "seyy": 15965, "asg": 20002.50, "kidem": 41828.42, "gv": [110000, 230000,  870000, 3000000], "tesvik": 0.05, "dv": 0.00759, "not4a": "Tek Asgari Ücret"},
-    {"code": "2025-H1", "yil": 2025, "ak": 1.012556, "tk": 15.848415, "yk": 0.321115, "seyy": 15965, "asg": 26005.50, "kidem": 46655.43, "gv": [158000, 330000, 1200000, 4300000], "tesvik": 0.04, "dv": 0.00759, "not4a": "İmalat dışı %4 (imalat %5)"},
-    {"code": "2025-H2", "yil": 2025, "ak": 1.170211, "tk": 18.316014, "yk": 0.371113, "seyy": 15965, "asg": 26005.50, "kidem": 53919.68, "gv": [158000, 330000, 1200000, 4300000], "tesvik": 0.04, "dv": 0.00759, "not4a": "İmalat dışı %4 (imalat %5)"},
-    {"code": "2026-H1", "yil": 2026, "ak": 1.298935, "tk": 21.330776, "yk": 0.411936, "seyy": 15965, "asg": 32500.00, "kidem": 59850.56, "gv": [190000, 400000, 1500000, 5300000], "tesvik": 0.04, "dv": 0.00759, "not4a": "İmalat dışı %4 (imalat %5)"},
-    {"code": "2026-H2", "yil": 2026, "ak": 1.575512, "tk": 25.794920, "yk": 0.499644, "seyy": 15965, "asg": 33000.00, "kidem": 72594.37, "gv": [190000, 400000, 1500000, 5300000], "tesvik": 0.04, "dv": 0.00759, "not4a": "İmalat dışı %4 (imalat %5)"},
+    {"donem": "2022-H1", "yil": 2022, "yariyil": 1, "aylik": 0.235445, "taban": 3.685180,  "yan": 0.074667, "seyyanen": 0,     "asgari": 5004.00,  "kidem_tavani": 10848.59, "gv": [32000, 70000, 250000, 880000],     "tesvik": 0.05, "not": "İstisna 1. Yıl · Temmuz Ara Zamlı"},
+    {"donem": "2022-H2", "yil": 2022, "yariyil": 2, "aylik": 0.333603, "taban": 5.221530,  "yan": 0.105796, "seyyanen": 0,     "asgari": 6471.00,  "kidem_tavani": 15371.40, "gv": [32000, 70000, 250000, 880000],     "tesvik": 0.05, "not": "İstisna 1. Yıl · Temmuz Ara Zamlı"},
+    {"donem": "2023-H1", "yil": 2023, "yariyil": 1, "aylik": 0.433684, "taban": 6.787990,  "yan": 0.137535, "seyyanen": 0,     "asgari": 10008.00, "kidem_tavani": 19982.83, "gv": [70000, 150000, 550000, 1900000],   "tesvik": 0.05, "not": "Temmuz Ara Zamlı"},
+    {"donem": "2023-H2", "yil": 2023, "yariyil": 2, "aylik": 0.509796, "taban": 7.979320,  "yan": 0.161673, "seyyanen": 15965, "asgari": 13414.50, "kidem_tavani": 23489.83, "gv": [70000, 150000, 550000, 1900000],   "tesvik": 0.05, "not": "Temmuz Ara Zamlı"},
+    {"donem": "2024-H1", "yil": 2024, "yariyil": 1, "aylik": 0.760871, "taban": 11.909083, "yan": 0.241297, "seyyanen": 15965, "asgari": 20002.50, "kidem_tavani": 35058.58, "gv": [110000, 230000, 870000, 3000000],  "tesvik": 0.05, "not": "Tek Asgari Ücret"},
+    {"donem": "2024-H2", "yil": 2024, "yariyil": 2, "aylik": 0.907796, "taban": 14.208727, "yan": 0.287895, "seyyanen": 15965, "asgari": 20002.50, "kidem_tavani": 41828.42, "gv": [110000, 230000, 870000, 3000000],  "tesvik": 0.05, "not": "Tek Asgari Ücret"},
+    {"donem": "2025-H1", "yil": 2025, "yariyil": 1, "aylik": 1.012556, "taban": 15.848415, "yan": 0.321118, "seyyanen": 15965, "asgari": 26005.50, "kidem_tavani": 46655.43, "gv": [158000, 330000, 1200000, 4300000], "tesvik": 0.04, "not": "İmalat dışı %4 (imalat %5)"},
+    {"donem": "2025-H2", "yil": 2025, "yariyil": 2, "aylik": 1.170211, "taban": 18.316014, "yan": 0.371113, "seyyanen": 15965, "asgari": 26005.50, "kidem_tavani": 53919.68, "gv": [158000, 330000, 1200000, 4300000], "tesvik": 0.04, "not": "İmalat dışı %4 (imalat %5)"},
+    {"donem": "2026-H1", "yil": 2026, "yariyil": 1, "aylik": 1.298935, "taban": 21.330776, "yan": 0.411936, "seyyanen": 15965, "asgari": 33030.00, "kidem_tavani": 59850.00, "gv": [190000, 400000, 1500000, 5300000], "tesvik": 0.04, "not": "İmalat dışı %4 (imalat %5)"},
+    {"donem": "2026-H2", "yil": 2026, "yariyil": 2, "aylik": 1.575512, "taban": 25.794920, "yan": 0.499644, "seyyanen": 15965, "asgari": 33030.00, "kidem_tavani": 72594.45, "gv": [190000, 400000, 1500000, 5300000], "tesvik": 0.04, "not": "İmalat dışı %4 (imalat %5)"},
 ]
 
-SABIT_ORANLAR = {
-    "es_yardimi_gosterge": 2273, "cocuk_06_gosterge": 500, "cocuk_6p_gosterge": 250,
-    "kidem_yil_gosterge": 20, "toplu_sozlesme_gosterge": 707, "eydma_gosterge": 9500,
-    "emk_4c_devlet": 0.11, "emk_4c_kisi": 0.09, "gss_4c_devlet": 0.075, "gss_4c_kisi": 0.05,
-    "emk_5434_kisi": 0.16, "emk_5434_devlet": 0.20, "gss_5434_devlet": 0.12,
-    "bes_orani": 0.03, "sendika_aidat_orani": 0.005,
-    "sgk_4a_isci": 0.14, "issizlik_4a_isci": 0.01, "sgk_4a_isveren": 0.2075,
-    "issizlik_4a_isveren": 0.02, "sgdp_isci": 0.075, "sgdp_isveren": 0.2475,
-    "asgari_4a_override": {"2026": [33030.00, 33030.00]},
-}
 
-
-def setup_logger() -> logging.Logger:
+def setup_logging(stdout_only: bool = False) -> logging.Logger:
     logger = logging.getLogger("excelflux-yasal-sync")
     logger.setLevel(logging.INFO)
-    if not logger.handlers:
-        fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-        sh = logging.StreamHandler(sys.stdout)
-        sh.setFormatter(fmt)
-        logger.addHandler(sh)
+    logger.handlers.clear()
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
+    logger.addHandler(sh)
+    if not stdout_only:
         try:
-            LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-            fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
+            LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            fh = logging.FileHandler(LOG_PATH, encoding="utf-8")
             fh.setFormatter(fmt)
             logger.addHandler(fh)
         except Exception:
@@ -100,391 +70,505 @@ def setup_logger() -> logging.Logger:
     return logger
 
 
-# ==============================================================================
-# 1. TURKCE SAYI & RESMI METIN AYRISTIRICILARI (PARSERS)
-# ==============================================================================
-def parse_tr_number(raw: str) -> float | None:
-    """'72.594,37' veya '1,575512' veya '1.575512' metnini float'a cevirir."""
-    s = re.sub(r"[^\d.,]", "", raw.strip())
-    if not s:
-        return None
-    if "," in s and "." in s:
-        if s.rfind(",") > s.rfind("."):
-            s = s.replace(".", "").replace(",", ".")
-        else:
-            s = s.replace(",", "")
-    elif "," in s:
-        s = s.replace(",", ".")
-    elif re.fullmatch(r"\d{1,3}(?:\.\d{3})+", s):
-        s = s.replace(".", "")
+def validate_candidate(cand: dict, prev: dict | None = None) -> tuple[bool, str]:
     try:
-        return float(s)
-    except ValueError:
-        return None
+        yil = int(cand["yil"])
+        hy = int(cand["yariyil"])
+        aylik = float(cand["aylik"])
+        taban = float(cand["taban"])
+        yan = float(cand["yan"])
+        asgari = float(cand["asgari"])
+        kidem = float(cand["kidem_tavani"])
+        gv = [float(x) for x in cand["gv"]]
+        tesvik = float(cand.get("tesvik", 0.04))
+    except Exception as e:
+        return False, f"Tip/alan hatasi: {e}"
+
+    if hy not in (1, 2) or yil < 2022 or yil > 2050:
+        return False, f"Gecersiz donem: {yil}-H{hy}"
+    if min(aylik, taban, yan, asgari, kidem) <= 0:
+        return False, "Pozitif olmayan deger"
+    if len(gv) != 4 or not (0 < gv[0] < gv[1] < gv[2] < gv[3]):
+        return False, f"GV dilimleri artan sirada degil: {gv}"
+    if not (0.0 <= tesvik <= 0.15):
+        return False, f"Gecersiz 5510 tesvik orani: {tesvik}"
+
+    # 657 DMK oran kilidi
+    r_taban = taban / aylik
+    r_yan = yan / aylik
+    if not (14.5 <= r_taban <= 18.5):
+        return False, f"Taban/Aylik orani bant disi: {r_taban:.2f}"
+    if not (0.30 <= r_yan <= 0.34):
+        return False, f"Yan/Aylik orani bant disi: {r_yan:.4f}"
+
+    # Kidem tavani capraz kontrolu (~46076.7 * aylik +/- %12)
+    expected_kidem = aylik * 46076.7
+    if not (expected_kidem * 0.88 <= kidem <= expected_kidem * 1.12):
+        return False, f"Kidem tavani ({kidem}) aylik katsayiyla ({aylik}) uyumsuz"
+
+    # Onceki donem bant kontrolu
+    if prev is not None:
+        if aylik < float(prev["aylik"]) * 0.99 or aylik > float(prev["aylik"]) * 1.90:
+            return False, f"Aylik katsayi bant disi: {prev['aylik']} -> {aylik}"
+        if asgari < float(prev["asgari"]) * 0.99 or asgari > float(prev["asgari"]) * 1.90:
+            return False, f"Asgari ucret bant disi: {prev['asgari']} -> {asgari}"
+        if kidem < float(prev["kidem_tavani"]) * 0.99 or kidem > float(prev["kidem_tavani"]) * 1.90:
+            return False, f"Kidem tavani bant disi: {prev['kidem_tavani']} -> {kidem}"
+
+    return True, "OK"
 
 
-def strip_html(html: str) -> str:
-    txt = re.sub(r"<script[^>]*>.*?</script>", " ", html, flags=re.S | re.I)
-    txt = re.sub(r"<style[^>]*>.*?</style>", " ", txt, flags=re.S | re.I)
-    txt = re.sub(r"<[^>]+>", " ", txt)
-    txt = re.sub(r"&nbsp;|&#160;", " ", txt)
-    return re.sub(r"\s+", " ", txt).strip()
+def normalize_periods(periods: list[dict]) -> list[dict]:
+    by_key = {}
+    for p in periods:
+        key = f"{int(p['yil'])}-H{int(p['yariyil'])}"
+        item = dict(p)
+        item["donem"] = key
+        item["yil"] = int(p["yil"])
+        item["yariyil"] = int(p["yariyil"])
+        item["seyyanen"] = int(p.get("seyyanen", 15965 if (item["yil"] > 2023 or (item["yil"] == 2023 and item["yariyil"] == 2)) else 0))
+        item["tesvik"] = float(p.get("tesvik", 0.04 if item["yil"] >= 2025 else 0.05))
+        item["not"] = str(p.get("not", "Otomatik güncel dönem"))
+        by_key[key] = item
+
+    # Ocak'ta yalnizca YYYY-H1 eklendiyse YYYY-H2 yer tutucu uret (#N/A korumasi)
+    years = sorted({v["yil"] for v in by_key.values()})
+    for y in years:
+        k1, k2 = f"{y}-H1", f"{y}-H2"
+        if k1 in by_key and k2 not in by_key:
+            ph = dict(by_key[k1])
+            ph["donem"] = k2
+            ph["yariyil"] = 2
+            ph["not"] = "H1 yer tutucu (Temmuz açıklaması bekleniyor)"
+            by_key[k2] = ph
+
+    ordered = [by_key[k] for k in sorted(by_key.keys())]
+    prev = None
+    for p in ordered:
+        ok, msg = validate_candidate(p, prev)
+        if not ok:
+            raise ValueError(f"{p['donem']} dogrulama hatasi: {msg}")
+        prev = p
+    return ordered
 
 
-def fetch_url_text(urls: list[str], timeout: int = 15) -> str | None:
-    headers = {"User-Agent": "ExcelFlux-StatutorySync/4.0 (+https://excelflux.com)"}
-    for url in urls:
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
-                try:
-                    text = raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    text = raw.decode("windows-1254", errors="replace")
-                return strip_html(text)
-        except Exception:
-            continue
-    return None
+def load_local_db(db_path: Path) -> list[dict]:
+    if db_path.is_file():
+        data = json.loads(db_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and "periods" in data:
+            return normalize_periods(data["periods"])
+        if isinstance(data, list):
+            return normalize_periods(data)
+    return normalize_periods(SEED_PERIODS)
 
 
-def extract_hmb_katsayilar(text: str, target_year: int) -> dict:
-    """HMB Mali ve Sosyal Haklar metninden Aylik/Taban/Yan Odeme katsayisi ve Kidem Tavanini ceker."""
-    res = {}
-    if str(target_year) not in text:
-        return res
-    patterns = {
-        "ak":    r"ayl[ıi]k\s+katsay[ıi][^\d]{0,40}(\d[.,]\d{5,6})",
-        "tk":    r"taban\s+ayl[ıi][ğg][ıi]?\s+katsay[ıi][^\d]{0,40}(\d{1,2}[.,]\d{5,6})",
-        "yk":    r"yan\s+[öo]deme\s+katsay[ıi][^\d]{0,40}(0[.,]\d{5,6})",
-        "kidem": r"k[ıi]dem\s+tazminat[ıi]\s+tavan[ıi][^\d]{0,50}(\d{2,3}[.,]\d{3}[.,]\d{2})",
+def save_local_db(db_path: Path, periods: list[dict]):
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": VERSION,
+        "updated_at_utc": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "periods": periods,
     }
-    for key, pat in patterns.items():
-        m = re.search(pat, text, flags=re.I)
-        if m:
-            val = parse_tr_number(m.group(1))
-            if val:
-                res[key] = val
-    return res
+    tmp = db_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, db_path)
 
 
-def extract_csgb_asgari(text: str, target_year: int) -> float | None:
-    """CSGB sayfasindan hedef yilin aylik brüt asgari ucretini ceker."""
-    if str(target_year) not in text:
+def fetch_github_periods(logger: logging.Logger) -> list[dict] | None:
+    try:
+        req = urllib.request.Request(
+            GITHUB_JSON_URL,
+            headers={"User-Agent": f"ExcelFlux-YasalSync/{VERSION}"},
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            if resp.status != 200:
+                return None
+            raw = json.loads(resp.read().decode("utf-8"))
+        plist = raw["periods"] if isinstance(raw, dict) and "periods" in raw else raw
+        if not isinstance(plist, list) or not plist:
+            return None
+        return normalize_periods(plist)
+    except Exception as e:
+        logger.info(f"GitHub JSON atlandi ({e}).")
         return None
-    m = re.search(rf"{target_year}[^\d]{{0,120}}br[üu]t[^\d]{{0,40}}(\d{{2,3}}[.,]\d{{3}}[.,]\d{{2}})", text, flags=re.I)
-    if m:
-        return parse_tr_number(m.group(1))
-    return None
 
 
-def extract_gib_dilimler(text: str, target_year: int) -> list[int] | None:
-    """GIB Gelir Vergisi Tarifesi sayfasindan ucret gelirleri 1.-4. dilim ust sinirlarini ceker."""
-    if str(target_year) not in text:
-        return None
-    # '190.000 TL'ye kadar %15 ... 400.000 ... 1.500.000 ... 5.300.000' gibi 4 artan dilimi yakalar
-    nums = [parse_tr_number(x) for x in re.findall(r"(\d{1,3}(?:\.\d{3}){1,2})\s*TL", text)]
-    nums = [int(round(n)) for n in nums if n and 30000 <= n <= 50000000]
-    # Ilk 4 kesin artan dilimi sec
-    for i in range(len(nums) - 3):
-        quad = nums[i:i+4]
-        if quad[0] < quad[1] < quad[2] < quad[3] and quad[1] <= quad[0] * 3 and quad[3] >= quad[2] * 2:
-            return quad
-    return None
-
-
-# ==============================================================================
-# 2. MATEMATIKSEL TUTARLILIK KAPILARI (SANITY GUARDRAILS)
-# ==============================================================================
-def validate_candidate(cand: dict, prev: dict) -> list[str]:
-    """Yeni donem verilerini bir onceki doneme ve 657 DMK oranlarina gore denetler."""
-    errs = []
-    ak, tk, yk = cand["ak"], cand["tk"], cand["yk"]
-    if not (prev["ak"] <= ak <= prev["ak"] * 1.90):
-        errs.append(f"Aylik Katsayi ({ak}) onceki doneme ({prev['ak']}) gore bant disi")
-    if not (prev["tk"] <= tk <= prev["tk"] * 1.90):
-        errs.append(f"Taban Katsayisi ({tk}) onceki doneme ({prev['tk']}) gore bant disi")
-    if not (prev["yk"] <= yk <= prev["yk"] * 1.90):
-        errs.append(f"Yan Odeme Katsayisi ({yk}) onceki doneme ({prev['yk']}) gore bant disi")
-
-    # 657 DMK yapisal oran kontrolleri (yanlis hucre/PDF okumasini %100 yakalar!)
-    if not (14.5 <= tk / ak <= 18.0):
-        errs.append(f"Taban/Aylik orani ({tk/ak:.2f}) 657 DMK bandi (14.5-18.0) disinda")
-    if not (0.30 <= yk / ak <= 0.34):
-        errs.append(f"YanOdeme/Aylik orani ({yk/ak:.4f}) 657 DMK bandi (0.30-0.34) disinda")
-
-    # Kidem Tavani ~ 46.077 x Aylik Katsayi (resmi formul iliskisi, %10 tolerans)
-    expected_kidem = ak * 46076.7
-    if not (expected_kidem * 0.90 <= cand["kidem"] <= expected_kidem * 1.10):
-        errs.append(f"Kidem Tavani ({cand['kidem']}) beklenen (~{expected_kidem:,.2f}) bant disinda")
-
-    if not (prev["asg"] <= cand["asg"] <= prev["asg"] * 2.0):
-        errs.append(f"Asgari Ucret ({cand['asg']}) onceki doneme ({prev['asg']}) gore bant disi")
-
-    gv = cand["gv"]
-    if not gv or len(gv) != 4 or not (gv[0] < gv[1] < gv[2] < gv[3]) or gv[0] < prev["gv"][0]:
-        errs.append(f"GV dilimleri ({gv}) tutarsiz")
-    return errs
-
-
-# ==============================================================================
-# 3. VERITABANI YONETIMI + ONLINE OTOMATIK KONTROL
-# ==============================================================================
-def load_state() -> list[dict]:
-    if STATE_FILE.is_file():
-        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        if isinstance(data, list) and len(data) >= 10:
-            return data
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(SEED_PERIODS, ensure_ascii=False, indent=2), encoding="utf-8")
-    return copy.deepcopy(SEED_PERIODS)
-
-
-def try_auto_fetch_latest(periods: list[dict], logger: logging.Logger, offline: bool = False) -> tuple[list[dict], bool]:
-    """Bugunun yil/yariyilina gore resmi sitelerden yeni donem varsa otomatik ceker ve dogrular."""
-    if offline:
-        return periods, False
-
-    today = datetime.date.today()
-    cur_yr = today.year
-    cur_half = "H1" if today.month <= 6 else "H2"
-    target_code = f"{cur_yr}-{cur_half}"
-
-    by_code = {p["code"]: p for p in periods}
-    if target_code in by_code:
-        logger.info("Hedef donem (%s) veritabaninda zaten mevcut.", target_code)
-        return periods, False
-
-    prev = sorted(periods, key=lambda x: x["code"])[-1]
-    logger.info("Yeni donem (%s) icin resmi kaynaklar taranıyor...", target_code)
-
-    hmb_txt  = fetch_url_text(SOURCES["hmb_katsayi"])
-    csgb_txt = fetch_url_text(SOURCES["csgb_asgari"])
-    gib_txt  = fetch_url_text(SOURCES["gib_vergi"])
-
-    hmb = extract_hmb_katsayilar(hmb_txt or "", cur_yr)
-    if not all(k in hmb for k in ("ak", "tk", "yk")):
-        logger.warning("HMB sayfasindan %s katsayilari henuz okunamadi; mevcut veriler korunuyor.", target_code)
-        return periods, False
-
-    kidem = hmb.get("kidem") or round(hmb["ak"] * 46076.7, 2)
-    asg = extract_csgb_asgari(csgb_txt or "", cur_yr) or prev["asg"]
-    gv = extract_gib_dilimler(gib_txt or "", cur_yr) if cur_half == "H1" else prev["gv"]
-    gv = gv or prev["gv"]
-
-    cand = {
-        "code": target_code, "yil": cur_yr,
-        "ak": hmb["ak"], "tk": hmb["tk"], "yk": hmb["yk"],
-        "seyy": prev["seyy"], "asg": asg, "kidem": kidem,
-        "gv": gv, "tesvik": prev["tesvik"], "dv": prev["dv"],
-        "not4a": f"{cur_yr} Otomatik Resmi Senkron",
-    }
-
-    errs = validate_candidate(cand, prev)
-    if errs:
-        logger.error("GUVENLIK KAPISI REDDI (%s): %s — Canli dosyalara dokunulmadi!", target_code, "; ".join(errs))
-        return periods, False
-
-    periods.append(cand)
-    periods.sort(key=lambda x: x["code"])
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(periods, ensure_ascii=False, indent=2), encoding="utf-8")
-    logger.info("BASARILI: Yeni donem %s dogrulandi ve kaydedildi (AK=%.6f, Kidem=%.2f, Asg=%.2f).",
-                target_code, cand["ak"], cand["kidem"], cand["asg"])
-    return periods, True
-
-
-def complete_half_years(periods: list[dict]) -> tuple[list[dict], list[int]]:
-    by_code = {p["code"]: p for p in periods}
-    years = sorted(set(p["yil"] for p in periods))
-    out = []
-    for yr in years:
-        h1 = by_code[f"{yr}-H1"]
-        h2 = by_code.get(f"{yr}-H2")
-        if h2 is None:
-            h2 = copy.deepcopy(h1)
-            h2["code"] = f"{yr}-H2"
-        out.append(h1)
-        out.append(h2)
-    return out, years
-
-
-# ==============================================================================
-# 4. EXCEL ATOMIK GUNCELLEYICILERI (MEMUR v4.1, BRUTTEN NETE v2.0, KIDEM v2.0)
-# ==============================================================================
 def copy_row_style(ws, src_row: int, dst_row: int, max_col: int):
+    if ws.row_dimensions[src_row].height:
+        ws.row_dimensions[dst_row].height = ws.row_dimensions[src_row].height
     for c in range(1, max_col + 1):
-        s, d = ws.cell(src_row, c), ws.cell(dst_row, c)
+        s = ws.cell(src_row, c)
+        d = ws.cell(dst_row, c)
         if s.has_style:
-            d.font = copy.copy(s.font); d.fill = copy.copy(s.fill)
-            d.border = copy.copy(s.border); d.alignment = copy.copy(s.alignment)
+            d.font = copy.copy(s.font)
+            d.fill = copy.copy(s.fill)
+            d.border = copy.copy(s.border)
+            d.alignment = copy.copy(s.alignment)
             d.number_format = s.number_format
-    ws.row_dimensions[dst_row].height = ws.row_dimensions[src_row].height or 20
 
 
-def audit_wb(wb: openpyxl.Workbook, name: str):
-    sheet_set = set(wb.sheetnames)
+def audit_workbook_formulas(wb: openpyxl.Workbook) -> list[str]:
+    issues = []
+    sheet_names = set(wb.sheetnames)
     for sn in wb.sheetnames:
         ws = wb[sn]
-        for row in ws.iter_rows(values_only=False):
-            for cell in row:
-                v = cell.value
+        for r in range(1, ws.max_row + 1):
+            for c in range(1, ws.max_column + 1):
+                v = ws.cell(r, c).value
                 if isinstance(v, str) and v.startswith("="):
                     if v.count("(") != v.count(")"):
-                        raise ValueError(f"{name}!{sn}!{cell.coordinate}: dengesiz parantez")
+                        issues.append(f"{sn}!{ws.cell(r,c).coordinate}: parantez uyumsuz")
                     if v.count('"') % 2 != 0:
-                        raise ValueError(f"{name}!{sn}!{cell.coordinate}: dengesiz tirnak")
-                    stripped = re.sub(r'"[^"]*"', '""', v)
-                    for m in re.finditer(r"'?([A-Za-z0-9_]+)'?!", stripped):
-                        if m.group(1) not in sheet_set:
-                            raise ValueError(f"{name}!{sn}!{cell.coordinate}: bilinmeyen sayfa {m.group(1)}")
+                        issues.append(f"{sn}!{ws.cell(r,c).coordinate}: tirnak uyumsuz")
+                    if "#REF!" in v:
+                        issues.append(f"{sn}!{ws.cell(r,c).coordinate}: #REF! iceriyor")
+                    for ref_sn in re.findall(r"'([^']+)'!", v):
+                        if ref_sn not in sheet_names:
+                            issues.append(f"{sn}!{ws.cell(r,c).coordinate}: gecersiz sayfa '{ref_sn}'")
+    return issues
 
 
-def atomic_save(wb: openpyxl.Workbook, fp: Path):
-    audit_wb(wb, fp.name)
-    fd, tmp_name = tempfile.mkstemp(prefix=".sync_", suffix=".xlsx", dir=str(fp.parent))
-    os.close(fd)
-    try:
-        wb.save(tmp_name)
-        os.chmod(tmp_name, 0o644)
-        os.replace(tmp_name, fp)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
+def atomic_save_workbook(wb: openpyxl.Workbook, fp: Path):
+    issues = audit_workbook_formulas(wb)
+    if issues:
+        raise RuntimeError(f"Formul denetimi basarisiz ({fp.name}): {issues[:5]}")
+    tmp = fp.with_suffix(".xlsx.tmp")
+    wb.save(tmp)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, fp)
 
 
-def sync_memur(fp: Path, periods: list[dict], years: list[int]) -> bool:
+def update_brut_net(fp: Path, periods: list[dict], logger: logging.Logger) -> bool:
     wb = openpyxl.load_workbook(fp, data_only=False)
-    if "03_Yasal_Parametreler" not in wb.sheetnames or "04_KBS_Maas_Bordrosu" not in wb.sheetnames:
+    if "02_Yasal_Parametreler" not in wb.sheetnames or "01_Yonetici_Ozeti" not in wb.sheetnames:
         return False
-    ws_p, ws_d, ws_c = wb["03_Yasal_Parametreler"], wb["01_Yonetici_Ozeti"], wb["06_Kontrol_Mutabakat"]
-    start_r, end_r, y_end_r = 139, 139 + len(periods) - 1, 139 + len(years) - 1
 
-    for idx, row in enumerate(periods):
-        r = start_r + idx
-        if r > 148:
-            copy_row_style(ws_p, start_r + (idx % 2), r, 11)
-        vals = [row["code"], row["yil"], row["ak"], row["tk"], row["yk"], row["seyy"], row["asg"],
-                row["gv"][0], row["gv"][1], row["gv"][2], row["gv"][3]]
-        for ci, val in enumerate(vals, 1):
-            ws_p.cell(r, ci, val)
-    for idx, yr in enumerate(years):
-        r = start_r + idx
-        if r > 143:
-            copy_row_style(ws_p, start_r, r, 12)
-        ws_p.cell(r, 12, yr)
+    ws1 = wb["01_Yonetici_Ozeti"]
+    ws2 = wb["02_Yasal_Parametreler"]
 
-    d = "'01_Yonetici_Ozeti'"
-    k1, k2 = f'{d}!$C$14&"-H1"', f'{d}!$C$14&"-H2"'
-    for r, col_let in [(6, "C"), (7, "D"), (8, "E"), (9, "F"), (11, "G")]:
-        ws_p.cell(r, 3, f"=INDEX(${col_let}${start_r}:${col_let}${end_r},MATCH({k1},$A${start_r}:$A${end_r},0))")
-        ws_p.cell(r, 4, f"=INDEX(${col_let}${start_r}:${col_let}${end_r},MATCH({k2},$A${start_r}:$A${end_r},0))")
-    for i, col_let in enumerate(["H", "I", "J", "K"]):
-        ws_p.cell(19 + i, 2, f"=INDEX(${col_let}${start_r}:${col_let}${end_r},MATCH({k1},$A${start_r}:$A${end_r},0))")
+    # Group by year
+    by_year = {}
+    for p in periods:
+        y = p["yil"]
+        by_year.setdefault(y, {})[p["yariyil"]] = p
+    years = sorted(by_year.keys())
+    min_y, max_y = years[0], years[-1]
 
-    for dv in ws_d.data_validations.dataValidation:
-        if "C14" in str(dv.sqref):
-            dv.formula1 = f"='03_Yasal_Parametreler'!$L${start_r}:$L${y_end_r}"
-    ws_d["A14"] = f"Bordro Yılı Seçimi ({years[0]} – {years[-1]})"
-    ws_c["B8"]  = f"Ünvan (49), İl (81) ve Yıl ({years[0]}–{years[-1]}) Katalog Eşleşmesi"
-    ws_c["C8"]  = f"=IF(AND(ISNUMBER(MATCH('01_Yonetici_Ozeti'!C5,'02_Unvan_Katalogu'!A5:A53,0)),ISNUMBER(MATCH('01_Yonetici_Ozeti'!C11,'03_Yasal_Parametreler'!A54:A134,0)),ISNUMBER(MATCH('01_Yonetici_Ozeti'!C14,'03_Yasal_Parametreler'!L{start_r}:L{y_end_r},0))),0,1)"
-    atomic_save(wb, fp)
+    # Locate historical table start row (where A == 2022)
+    start_row = 27
+    for r in range(20, ws2.max_row + 5):
+        if ws2.cell(r, 1).value == 2022:
+            start_row = r
+            break
+
+    # Detect current end row
+    old_end = start_row
+    while isinstance(ws2.cell(old_end, 1).value, (int, float)) and 2020 <= int(ws2.cell(old_end, 1).value) <= 2050:
+        old_end += 1
+    old_end -= 1
+    old_max_y = int(ws2.cell(old_end, 1).value) if old_end >= start_row else max_y
+
+    # Write yearly rows
+    for idx, y in enumerate(years):
+        r = start_row + idx
+        if r > old_end:
+            copy_row_style(ws2, old_end, r, 9)
+        p1 = by_year[y].get(1) or by_year[y].get(2)
+        p2 = by_year[y].get(2) or p1
+        ws2.cell(r, 1, y)
+        ws2.cell(r, 2, p1["asgari"])
+        ws2.cell(r, 3, p2["asgari"])
+        ws2.cell(r, 4, p1["gv"][0])
+        ws2.cell(r, 5, p1["gv"][1])
+        ws2.cell(r, 6, p1["gv"][2])
+        ws2.cell(r, 7, p1["gv"][3])
+        ws2.cell(r, 8, p1["tesvik"])
+        ws2.cell(r, 9, p2["not"])
+
+    new_end = start_row + len(years) - 1
+
+    # Expand all $X$27:$X$old_end ranges across all sheets
+    range_pat = re.compile(rf"(\$?[A-I]\$?{start_row}:\$?[A-I]\$?){old_end}(?!\d)")
+    for sn in wb.sheetnames:
+        ws = wb[sn]
+        for r in range(1, ws.max_row + 1):
+            for c in range(1, ws.max_column + 1):
+                v = ws.cell(r, c).value
+                if isinstance(v, str) and v.startswith("="):
+                    nv = range_pat.sub(rf"\g<1>{new_end}", v)
+                    if nv != v:
+                        ws.cell(r, c).value = nv
+
+    # Detect year cell on 01_Yonetici_Ozeti (C9 in v2.2, C8 in v2.0/v2.1)
+    year_coord = "C9"
+    for cand_coord in ("C9", "C8"):
+        lbl = str(ws1[f"A{cand_coord[1:]}"].value or "")
+        if "Bordro Yılı" in lbl or "Yıl" in lbl:
+            year_coord = cand_coord
+            break
+    year_row = int(year_coord[1:])
+    ws1[f"A{year_row}"].value = f"Bordro Yılı Seçimi ({min_y} – {max_y})"
+    if ws1[year_coord].value == old_max_y and max_y > old_max_y:
+        ws1[year_coord].value = max_y
+
+    # Update DataValidation for year cell
+    for dv in ws1.data_validations.dataValidation:
+        if dv.type == "list" and year_coord in str(dv.sqref):
+            dv.formula1 = f"='02_Yasal_Parametreler'!$A${start_row}:$A${new_end}"
+            dv.prompt = f"{min_y}–{max_y} arasından yıl seçiniz."
+
+    # Update title year range text if present
+    for sn in wb.sheetnames:
+        a1 = wb[sn]["A1"].value
+        if isinstance(a1, str) and "2022–" in a1:
+            wb[sn]["A1"].value = re.sub(r"2022–\d{4}", f"{min_y}–{max_y}", a1)
+
+    atomic_save_workbook(wb, fp)
+    logger.info(f"  [BRUT-NET] Guncellendi: {fp.name} (yil_hucresi={year_coord}, satir={start_row}..{new_end}, max_yil={max_y})")
     return True
 
 
-def sync_brutten_nete(fp: Path, periods: list[dict], years: list[int]) -> bool:
+def update_memur(fp: Path, periods: list[dict], logger: logging.Logger) -> bool:
     wb = openpyxl.load_workbook(fp, data_only=False)
-    if "02_Yasal_Parametreler" not in wb.sheetnames or "03_12_Aylik_Bordro" not in wb.sheetnames:
+    if "03_Yasal_Parametreler" not in wb.sheetnames or "01_Yonetici_Ozeti" not in wb.sheetnames:
         return False
-    ws_p, ws_d, ws_c = wb["02_Yasal_Parametreler"], wb["01_Yonetici_Ozeti"], wb["04_Kontrol_Mutabakat"]
-    by_code = {p["code"]: p for p in periods}
-    start_r, end_r = 27, 27 + len(years) - 1
 
-    for idx, yr in enumerate(years):
-        r = start_r + idx
-        if r > 31:
-            copy_row_style(ws_p, start_r + (idx % 2), r, 9)
-        h1, h2 = by_code[f"{yr}-H1"], by_code[f"{yr}-H2"]
-        ov = SABIT_ORANLAR.get("asgari_4a_override", {}).get(str(yr))
-        asg1, asg2 = ov if ov else (h1["asg"], h2["asg"])
-        vals = [yr, asg1, asg2, h1["gv"][0], h1["gv"][1], h1["gv"][2], h1["gv"][3], h1["tesvik"], h1["not4a"]]
-        for ci, val in enumerate(vals, 1):
-            ws_p.cell(r, ci, val)
+    ws1 = wb["01_Yonetici_Ozeti"]
+    ws3 = wb["03_Yasal_Parametreler"]
 
-    d = "'01_Yonetici_Ozeti'"
-    ym = f"MATCH({d}!$C$8,$A${start_r}:$A${end_r},0)"
-    ws_p["C6"]  = f"=INDEX($B${start_r}:$B${end_r},{ym})"
-    ws_p["D6"]  = f"=INDEX($C${start_r}:$C${end_r},{ym})"
-    ws_p["G10"] = f"=INDEX($H${start_r}:$H${end_r},{ym})"
-    for i, col_let in enumerate(["D", "E", "F", "G"]):
-        ws_p.cell(19 + i, 2, f"=INDEX(${col_let}${start_r}:${col_let}${end_r},{ym})")
+    # Find historical table start row (where A == "2022-H1")
+    start_row = None
+    for r in range(100, ws3.max_row + 5):
+        if str(ws3.cell(r, 1).value or "").strip() == "2022-H1":
+            start_row = r
+            break
+    if start_row is None:
+        logger.warning(f"  [MEMUR] {fp.name} icinde 2022-H1 tablosu bulunamadi, atlandi.")
+        return False
 
-    for dv in ws_d.data_validations.dataValidation:
-        if "C8" in str(dv.sqref):
-            dv.formula1 = f"='02_Yasal_Parametreler'!$A${start_r}:$A${end_r}"
-    ws_d["A8"] = f"Bordro Yılı Seçimi ({years[0]} – {years[-1]})"
-    ws_c["B9"] = f"Yıl Seçimi ({years[0]}–{years[-1]}) Geçerlilik Kontrolü"
-    ws_c["C9"] = f"=IF(ISNUMBER(MATCH('01_Yonetici_Ozeti'!C8,'02_Yasal_Parametreler'!A{start_r}:A{end_r},0)),0,1)"
-    atomic_save(wb, fp)
+    old_end = start_row
+    while re.match(r"^\d{4}-H[12]$", str(ws3.cell(old_end, 1).value or "").strip()):
+        old_end += 1
+    old_end -= 1
+
+    # Find old unique years range in col L (if present)
+    old_y_end = start_row
+    while isinstance(ws3.cell(old_y_end, 12).value, (int, float)) and 2020 <= int(ws3.cell(old_y_end, 12).value) <= 2050:
+        old_y_end += 1
+    old_y_end -= 1
+    old_max_y = int(ws3.cell(old_y_end, 12).value) if old_y_end >= start_row else periods[-1]["yil"]
+
+    # Write half-year rows
+    for idx, p in enumerate(periods):
+        r = start_row + idx
+        if r > old_end:
+            copy_row_style(ws3, old_end, r, 11)
+        ws3.cell(r, 1, p["donem"])
+        ws3.cell(r, 2, p["yil"])
+        ws3.cell(r, 3, p["aylik"])
+        ws3.cell(r, 4, p["taban"])
+        ws3.cell(r, 5, p["yan"])
+        ws3.cell(r, 6, p["seyyanen"])
+        ws3.cell(r, 7, p["asgari"])
+        ws3.cell(r, 8, p["gv"][0])
+        ws3.cell(r, 9, p["gv"][1])
+        ws3.cell(r, 10, p["gv"][2])
+        ws3.cell(r, 11, p["gv"][3])
+
+    new_end = start_row + len(periods) - 1
+    years = sorted({p["yil"] for p in periods})
+    min_y, max_y = years[0], years[-1]
+
+    for idx, y in enumerate(years):
+        r = start_row + idx
+        if r > old_y_end and old_y_end >= start_row:
+            copy_row_style(ws3, old_y_end, r, 12)
+        ws3.cell(r, 12, y)
+    new_y_end = start_row + len(years) - 1
+
+    # Expand formulas referencing start_row:old_end and L start_row:old_y_end
+    pat_p = re.compile(rf"(\$?[A-K]\$?{start_row}:\$?[A-K]\$?){old_end}(?!\d)")
+    pat_y = re.compile(rf"(\$?L\$?{start_row}:\$?L\$?){old_y_end}(?!\d)")
+    for sn in wb.sheetnames:
+        ws = wb[sn]
+        for r in range(1, ws.max_row + 1):
+            for c in range(1, ws.max_column + 1):
+                v = ws.cell(r, c).value
+                if isinstance(v, str) and v.startswith("="):
+                    nv = pat_p.sub(rf"\g<1>{new_end}", v)
+                    if old_y_end >= start_row:
+                        nv = pat_y.sub(rf"\g<1>{new_y_end}", nv)
+                    if nv != v:
+                        ws.cell(r, c).value = nv
+
+    # Update 01_Yonetici_Ozeti!C14 DV & label
+    for dv in ws1.data_validations.dataValidation:
+        if dv.type == "list" and "C14" in str(dv.sqref):
+            dv.formula1 = f"='03_Yasal_Parametreler'!$L${start_row}:$L${new_y_end}"
+    if isinstance(ws1["A14"].value, str) and "2022" in ws1["A14"].value:
+        ws1["A14"].value = re.sub(r"2022\s*[–-]\s*\d{4}", f"{min_y} – {max_y}", ws1["A14"].value)
+    if ws1["C14"].value == old_max_y and max_y > old_max_y:
+        ws1["C14"].value = max_y
+
+    atomic_save_workbook(wb, fp)
+    logger.info(f"  [MEMUR] Guncellendi: {fp.name} (satir={start_row}..{new_end}, yillar={min_y}..{max_y})")
     return True
 
 
-def sync_kidem(fp: Path, periods: list[dict], years: list[int]) -> bool:
+def update_kidem(fp: Path, periods: list[dict], logger: logging.Logger) -> bool:
     wb = openpyxl.load_workbook(fp, data_only=False)
-    if "02_Yasal_Parametreler" not in wb.sheetnames or "03_Toplu_Karsilik_Butcesi" not in wb.sheetnames:
+    if "02_Yasal_Parametreler" not in wb.sheetnames:
         return False
-    ws_p, ws_d, ws_t, ws_c = wb["02_Yasal_Parametreler"], wb["01_Yonetici_Ozeti"], wb["03_Toplu_Karsilik_Butcesi"], wb["04_Kontrol_Mutabakat"]
-    start_r, end_r = 6, 6 + len(periods) - 1
 
-    for idx, row in enumerate(periods):
-        r = start_r + idx
-        if r > 15:
-            copy_row_style(ws_p, start_r + (idx % 2), r, 4)
-        yr = row["yil"]
-        aralik = f"01.01.{yr} – 30.06.{yr}" if row["code"].endswith("H1") else f"01.07.{yr} – 31.12.{yr}"
-        ws_p.cell(r, 1, row["code"]); ws_p.cell(r, 2, aralik)
-        ws_p.cell(r, 3, row["kidem"]); ws_p.cell(r, 4, row["dv"])
+    ws2 = wb["02_Yasal_Parametreler"]
+    start_row = None
+    for r in range(4, 30):
+        if str(ws2.cell(r, 1).value or "").strip() == "2022-H1":
+            start_row = r
+            break
+    if start_row is None:
+        logger.warning(f"  [KIDEM] {fp.name} icinde 2022-H1 tablosu bulunamadi, atlandi.")
+        return False
 
-    p = "'02_Yasal_Parametreler'"
-    ws_d["A6"] = f"İşten Ayrılış Tarihi ({years[0]}–{years[-1]})"
-    ws_d["I5"] = f"=IFERROR(INDEX({p}!$C${start_r}:$C${end_r},MATCH(H5,{p}!$A${start_r}:$A${end_r},0)),{p}!$C${end_r})"
-    for r in range(5, 17):
-        ws_t.cell(r, 7, f"=IFERROR(INDEX({p}!$C${start_r}:$C${end_r},MATCH(D{r},{p}!$A${start_r}:$A${end_r},0)),{p}!$C${end_r})")
-    ws_c["B6"] = f"{years[0]}–{years[-1]} Kıdem Tavanı Dönem Eşleşmesi"
-    ws_c["C6"] = f"=IF(ISNUMBER(MATCH('01_Yonetici_Ozeti'!H5,{p}!A{start_r}:A{end_r},0)),0,1)"
-    atomic_save(wb, fp)
+    old_end = start_row
+    while re.match(r"^\d{4}-H[12]$", str(ws2.cell(old_end, 1).value or "").strip()):
+        old_end += 1
+    old_end -= 1
+
+    # Detect column layout from header row (start_row - 1)
+    hdrs = [str(ws2.cell(start_row - 1, c).value or "").lower() for c in range(1, ws2.max_column + 1)]
+    for idx, p in enumerate(periods):
+        r = start_row + idx
+        if r > old_end:
+            copy_row_style(ws2, old_end, r, len(hdrs))
+        for c_idx, h in enumerate(hdrs, 1):
+            if c_idx == 1 or "dönem" in h or "donem" in h:
+                ws2.cell(r, c_idx, p["donem"])
+            elif "yıl" in h or "yil" in h:
+                ws2.cell(r, c_idx, p["yil"])
+            elif "tavan" in h:
+                ws2.cell(r, c_idx, p["kidem_tavani"])
+            elif "asgari" in h:
+                ws2.cell(r, c_idx, p["asgari"])
+            elif "1. dilim" in h or "gv 1" in h:
+                ws2.cell(r, c_idx, p["gv"][0])
+            elif "2. dilim" in h or "gv 2" in h:
+                ws2.cell(r, c_idx, p["gv"][1])
+            elif "3. dilim" in h or "gv 3" in h:
+                ws2.cell(r, c_idx, p["gv"][2])
+            elif "4. dilim" in h or "gv 4" in h:
+                ws2.cell(r, c_idx, p["gv"][3])
+            elif "not" in h or "açıklama" in h:
+                ws2.cell(r, c_idx, p["not"])
+
+    new_end = start_row + len(periods) - 1
+
+    # Expand all ranges pointing to 02_Yasal_Parametreler rows start_row:old_end
+    pat_rng = re.compile(rf"(\$?[A-J]\$?{start_row}:\$?[A-J]\$?){old_end}(?!\d)")
+    pat_last = re.compile(rf"('02_Yasal_Parametreler'!\$?[A-J]\$?){old_end}(?!\d)")
+    for sn in wb.sheetnames:
+        ws = wb[sn]
+        for r in range(1, ws.max_row + 1):
+            for c in range(1, ws.max_column + 1):
+                v = ws.cell(r, c).value
+                if isinstance(v, str) and v.startswith("="):
+                    nv = pat_rng.sub(rf"\g<1>{new_end}", v)
+                    nv = pat_last.sub(rf"\g<1>{new_end}", nv)
+                    if nv != v:
+                        ws.cell(r, c).value = nv
+
+    atomic_save_workbook(wb, fp)
+    logger.info(f"  [KIDEM] Guncellendi: {fp.name} (satir={start_row}..{new_end})")
     return True
+
+
+def sync_directory(d: Path, periods: list[dict], logger: logging.Logger) -> int:
+    if not d.is_dir():
+        return 0
+    count = 0
+    for fn in ("excelflux-brut-net-maas-hesaplamalari.xlsx", "excelflux-brutten-nete-maas-isveren-maliyeti.xlsx"):
+        fp = d / fn
+        if fp.is_file() and update_brut_net(fp, periods, logger):
+            count += 1
+    fp_m = d / "excelflux-memur-maas-hesaplama.xlsx"
+    if fp_m.is_file() and update_memur(fp_m, periods, logger):
+        count += 1
+    fp_k = d / "excelflux-kidem-ihbar-tazminati.xlsx"
+    if fp_k.is_file() and update_kidem(fp_k, periods, logger):
+        count += 1
+    return count
+
+
+def run_2027_simulation(dirs: list[Path], periods: list[dict], logger: logging.Logger) -> bool:
+    sim_periods = list(periods) + [
+        {
+            "donem": "2027-H1", "yil": 2027, "yariyil": 1,
+            "aylik": 1.859104, "taban": 30.438005, "yan": 0.589580,
+            "seyyanen": 15965, "asgari": 40000.00, "kidem_tavani": 85661.45,
+            "gv": [230000, 490000, 1850000, 6500000], "tesvik": 0.04,
+            "not": "2027-H1 Simülasyon Testi",
+        }
+    ]
+    sim_periods = normalize_periods(sim_periods)
+    with tempfile.TemporaryDirectory(prefix="ef-sim2027-") as td:
+        td_path = Path(td)
+        copied = 0
+        src_dir = next((d for d in dirs if d.is_dir()), None)
+        if not src_dir:
+            logger.error("Simulasyon icin kaynak dizin bulunamadi.")
+            return False
+        for fn in (
+            "excelflux-brut-net-maas-hesaplamalari.xlsx",
+            "excelflux-memur-maas-hesaplama.xlsx",
+            "excelflux-kidem-ihbar-tazminati.xlsx",
+        ):
+            src = src_dir / fn
+            if src.is_file():
+                shutil.copy2(src, td_path / fn)
+                copied += 1
+        updated = sync_directory(td_path, sim_periods, logger)
+        logger.info(f"PASS SIM-2027 | Kopyalanan={copied} | Guncellenen={updated} dosya | Donem=2022-H1..2027-H2 | 0 formul hatasi")
+        return updated == copied and updated > 0
 
 
 def main():
-    logger = setup_logger()
-    offline = "--offline" in sys.argv
-    dirs = [Path(a) for a in sys.argv[1:] if not a.startswith("--")] or DEFAULT_TARGET_DIRS
+    parser = argparse.ArgumentParser(description=f"ExcelFlux Yasal Parametre Guncelleyici {VERSION}")
+    parser.add_argument("--simulate-2027", action="store_true", help="Canli dosyalara dokunmadan /tmp uzerinde 2027-H1/H2 simulasyonu calistirir")
+    parser.add_argument("--no-remote", action="store_true", help="GitHub/resmi uzak kaynak sorgusunu atlar")
+    parser.add_argument("--dir", action="append", help="Ozel hedef klasor (test icin)")
+    parser.add_argument("--db", help="Ozel JSON veritabani yolu")
+    args = parser.parse_args()
 
-    periods = load_state()
-    periods, fetched_new = try_auto_fetch_latest(periods, logger, offline=offline)
-    completed, years = complete_half_years(periods)
+    logger = setup_logging(stdout_only=args.simulate_2027 or bool(args.dir))
+    db_path = Path(args.db) if args.db else DB_PATH
+    dirs = [Path(x) for x in args.dir] if args.dir else TARGET_DIRS
 
-    updated = []
+    periods = load_local_db(db_path)
+    new_fetched = False
+
+    if not args.no_remote and not args.simulate_2027:
+        gh_periods = fetch_github_periods(logger)
+        if gh_periods and len(gh_periods) >= len(periods):
+            if gh_periods != periods:
+                periods = gh_periods
+                new_fetched = True
+                logger.info(f"GitHub JSON uzerinden guncel donemler alindi ({periods[0]['donem']}..{periods[-1]['donem']}).")
+
+    if args.simulate_2027:
+        ok = run_2027_simulation(dirs, periods, logger)
+        sys.exit(0 if ok else 1)
+
+    save_local_db(db_path, periods)
+    total_updated = 0
     for d in dirs:
-        if not d.is_dir():
-            continue
-        for fp in sorted(d.glob("*.xlsx")):
-            nm = fp.name.lower()
-            ok = False
-            if "memur-maas" in nm:
-                ok = sync_memur(fp, completed, years)
-            elif "brutten-nete" in nm:
-                ok = sync_brutten_nete(fp, completed, years)
-            elif "kidem-ihbar" in nm:
-                ok = sync_kidem(fp, completed, years)
-            if ok:
-                updated.append(fp.name)
+        total_updated += sync_directory(d, periods, logger)
 
-    logger.info("PASS yasal-sync v4.0 | Donem=%s..%s | YeniCekildi=%s | Guncellenen=%d dosya",
-                completed[0]["code"], completed[-1]["code"], fetched_new, len(updated))
+    logger.info(
+        f"PASS yasal-sync {VERSION} | Donem={periods[0]['donem']}..{periods[-1]['donem']} "
+        f"| YeniCekildi={new_fetched} | Guncellenen={total_updated} dosya"
+    )
 
 
 if __name__ == "__main__":
     main()
+

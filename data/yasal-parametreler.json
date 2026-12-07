@@ -1,0 +1,196 @@
+{
+  "schema_version": "v4.1",
+  "updated_at_utc": "2026-12-07T18:38:47Z",
+  "periods": [
+    {
+      "donem": "2022-H1",
+      "yil": 2022,
+      "yariyil": 1,
+      "aylik": 0.235445,
+      "taban": 3.68518,
+      "yan": 0.074667,
+      "seyyanen": 0,
+      "asgari": 5004.0,
+      "kidem_tavani": 10848.59,
+      "gv": [
+        32000,
+        70000,
+        250000,
+        880000
+      ],
+      "tesvik": 0.05,
+      "not": "İstisna 1. Yıl · Temmuz Ara Zamlı"
+    },
+    {
+      "donem": "2022-H2",
+      "yil": 2022,
+      "yariyil": 2,
+      "aylik": 0.333603,
+      "taban": 5.22153,
+      "yan": 0.105796,
+      "seyyanen": 0,
+      "asgari": 6471.0,
+      "kidem_tavani": 15371.4,
+      "gv": [
+        32000,
+        70000,
+        250000,
+        880000
+      ],
+      "tesvik": 0.05,
+      "not": "İstisna 1. Yıl · Temmuz Ara Zamlı"
+    },
+    {
+      "donem": "2023-H1",
+      "yil": 2023,
+      "yariyil": 1,
+      "aylik": 0.433684,
+      "taban": 6.78799,
+      "yan": 0.137535,
+      "seyyanen": 0,
+      "asgari": 10008.0,
+      "kidem_tavani": 19982.83,
+      "gv": [
+        70000,
+        150000,
+        550000,
+        1900000
+      ],
+      "tesvik": 0.05,
+      "not": "Temmuz Ara Zamlı"
+    },
+    {
+      "donem": "2023-H2",
+      "yil": 2023,
+      "yariyil": 2,
+      "aylik": 0.509796,
+      "taban": 7.97932,
+      "yan": 0.161673,
+      "seyyanen": 15965,
+      "asgari": 13414.5,
+      "kidem_tavani": 23489.83,
+      "gv": [
+        70000,
+        150000,
+        550000,
+        1900000
+      ],
+      "tesvik": 0.05,
+      "not": "Temmuz Ara Zamlı"
+    },
+    {
+      "donem": "2024-H1",
+      "yil": 2024,
+      "yariyil": 1,
+      "aylik": 0.760871,
+      "taban": 11.909083,
+      "yan": 0.241297,
+      "seyyanen": 15965,
+      "asgari": 20002.5,
+      "kidem_tavani": 35058.58,
+      "gv": [
+        110000,
+        230000,
+        870000,
+        3000000
+      ],
+      "tesvik": 0.05,
+      "not": "Tek Asgari Ücret"
+    },
+    {
+      "donem": "2024-H2",
+      "yil": 2024,
+      "yariyil": 2,
+      "aylik": 0.907796,
+      "taban": 14.208727,
+      "yan": 0.287895,
+      "seyyanen": 15965,
+      "asgari": 20002.5,
+      "kidem_tavani": 41828.42,
+      "gv": [
+        110000,
+        230000,
+        870000,
+        3000000
+      ],
+      "tesvik": 0.05,
+      "not": "Tek Asgari Ücret"
+    },
+    {
+      "donem": "2025-H1",
+      "yil": 2025,
+      "yariyil": 1,
+      "aylik": 1.012556,
+      "taban": 15.848415,
+      "yan": 0.321118,
+      "seyyanen": 15965,
+      "asgari": 26005.5,
+      "kidem_tavani": 46655.43,
+      "gv": [
+        158000,
+        330000,
+        1200000,
+        4300000
+      ],
+      "tesvik": 0.04,
+      "not": "İmalat dışı %4 (imalat %5)"
+    },
+    {
+      "donem": "2025-H2",
+      "yil": 2025,
+      "yariyil": 2,
+      "aylik": 1.170211,
+      "taban": 18.316014,
+      "yan": 0.371113,
+      "seyyanen": 15965,
+      "asgari": 26005.5,
+      "kidem_tavani": 53919.68,
+      "gv": [
+        158000,
+        330000,
+        1200000,
+        4300000
+      ],
+      "tesvik": 0.04,
+      "not": "İmalat dışı %4 (imalat %5)"
+    },
+    {
+      "donem": "2026-H1",
+      "yil": 2026,
+      "yariyil": 1,
+      "aylik": 1.298935,
+      "taban": 21.330776,
+      "yan": 0.411936,
+      "seyyanen": 15965,
+      "asgari": 33030.0,
+      "kidem_tavani": 59850.0,
+      "gv": [
+        190000,
+        400000,
+        1500000,
+        5300000
+      ],
+      "tesvik": 0.04,
+      "not": "İmalat dışı %4 (imalat %5)"
+    },
+    {
+      "donem": "2026-H2",
+      "yil": 2026,
+      "yariyil": 2,
+      "aylik": 1.575512,
+      "taban": 25.79492,
+      "yan": 0.499644,
+      "seyyanen": 15965,
+      "asgari": 33030.0,
+      "kidem_tavani": 72594.45,
+      "gv": [
+        190000,
+        400000,
+        1500000,
+        5300000
+      ],
+      "tesvik": 0.04,
+      "not": "İmalat dışı %4 (imalat %5)"
+    }
+  ]
+}
