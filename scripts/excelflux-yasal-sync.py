@@ -1,34 +1,45 @@
 #!/usr/bin/env python3
 """
-ExcelFlux Otomatik Resmi Yasal Parametre ve Excel Guncelleyici (v4.1)
+ExcelFlux Tam Otomatik Resmi Yasal Parametre ve Excel Guncelleyici (v4.2)
+- Kullanicidan hicbir manuel veri girisi istemez; Ocak ve Temmuz donemlerinde
+  resmi kaynaklari (HMB, Muhasebat, CSGB, GIB, Resmi Gazete) otomatik tarar.
+- Parcali yakalama destegi:
+  * Aralik sonu / Ocak basinda CSGB (Asgari Ucret) ve GIB (GV Dilimleri),
+    3-5 Ocak'ta HMB (Memur Katsayilari + Kidem Tavani) yayimlandikca
+    /var/lib/excelflux/pending-period.json dosyasinda biriktirir.
+  * Tum alanlar tamamlanip 4 matematiksel guvenlik kapisindan (validate_candidate)
+    gectigi anda yerel DB + prod & stage 3 Excel (/online/ dahil) otomatik guncellenir.
+- Temmuz (H2) akilli guncellemesi:
+  * Ocak'ta olusturulan YYYY-H2 yer tutucusunu (is_placeholder=True) tanir.
+  * Temmuz'da HMB yeni katsayi ve kidem tavanini yayimladiginda H1 GV dilimlerini
+    korur, varsa Temmuz asgari ucret ara zammini da alir ve gercek H2'ye gecer.
 - Desteklenen 3 sablon (prod + stage):
-  1) excelflux-brut-net-maas-hesaplamalari.xlsx (v2.2, C9 yil hucresi; eski C8 uyumlu)
+  1) excelflux-brut-net-maas-hesaplamalari.xlsx (v2.2, C9 yil hucresi)
   2) excelflux-memur-maas-hesaplama.xlsx (v4.1, 03_Yasal_Parametreler 139+)
   3) excelflux-kidem-ihbar-tazminati.xlsx (v2.0, 02_Yasal_Parametreler 6+)
-- Veri kaynaklari (oncelik sirasi):
-  1) GitHub merkezi JSON (raw.githubusercontent.com/excelflux/excelflux-templates/main/data/yasal-parametreler.json)
-  2) Resmi kaynaklar (HMB, CSGB, GIB) - yalnizca hedef donem eksikse
-  3) Yerel veritabani (/var/lib/excelflux/yasal-parametreler.json)
-- Tum aday veriler matematiksel guvenlik kapilarindan (validate_candidate) gecer.
-- Atomik kayit + formul denetimi ile canli Excel dosyalari asla bozulmaz.
 """
 
 import argparse
 import copy
 import datetime
+import html as html_lib
 import json
 import logging
 import os
 import re
 import shutil
+import ssl
+import subprocess
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 from pathlib import Path
 import openpyxl
 
-VERSION = "v4.1"
+VERSION = "v4.2"
 DB_PATH = Path("/var/lib/excelflux/yasal-parametreler.json")
+PENDING_PATH = Path("/var/lib/excelflux/pending-period.json")
 LOG_PATH = Path("/var/log/excelflux-yasal-sync.log")
 GITHUB_JSON_URL = "https://raw.githubusercontent.com/excelflux/excelflux-templates/main/data/yasal-parametreler.json"
 
@@ -37,17 +48,35 @@ TARGET_DIRS = [
     Path("/opt/excelflux-stage/app/dist/client/downloads/templates"),
 ]
 
+# Resmi kaynak URL listeleri
+HMB_URLS = [
+    "https://www.hmb.gov.tr/bumko-mali-ve-sosyal-haklar",
+    "https://www.hmb.gov.tr/kamu-mali-yonetim-ve-donusum-genel-mudurlugu-duyurulari",
+    "https://muhasebat.hmb.gov.tr/duyurular",
+    "https://www.resmigazete.gov.tr/",
+]
+CSGB_URLS = [
+    "https://www.csgb.gov.tr/asgari-ucret/",
+    "https://www.csgb.gov.tr/istatistikler/calisma-hayati-istatistikleri/asgari-ucret/",
+    "https://www.csgb.gov.tr/duyurular/",
+]
+GIB_URLS = [
+    "https://www.gib.gov.tr/yardim-ve-kaynaklar/yararli-bilgiler/gelir-vergisi-tarifesi",
+    "https://gib.gov.tr/yardim-ve-kaynaklar/yararli-bilgiler/gelir-vergisi-tarifesi",
+    "https://www.gib.gov.tr/mevzuat",
+]
+
 SEED_PERIODS = [
-    {"donem": "2022-H1", "yil": 2022, "yariyil": 1, "aylik": 0.235445, "taban": 3.685180,  "yan": 0.074667, "seyyanen": 0,     "asgari": 5004.00,  "kidem_tavani": 10848.59, "gv": [32000, 70000, 250000, 880000],     "tesvik": 0.05, "not": "İstisna 1. Yıl · Temmuz Ara Zamlı"},
-    {"donem": "2022-H2", "yil": 2022, "yariyil": 2, "aylik": 0.333603, "taban": 5.221530,  "yan": 0.105796, "seyyanen": 0,     "asgari": 6471.00,  "kidem_tavani": 15371.40, "gv": [32000, 70000, 250000, 880000],     "tesvik": 0.05, "not": "İstisna 1. Yıl · Temmuz Ara Zamlı"},
-    {"donem": "2023-H1", "yil": 2023, "yariyil": 1, "aylik": 0.433684, "taban": 6.787990,  "yan": 0.137535, "seyyanen": 0,     "asgari": 10008.00, "kidem_tavani": 19982.83, "gv": [70000, 150000, 550000, 1900000],   "tesvik": 0.05, "not": "Temmuz Ara Zamlı"},
-    {"donem": "2023-H2", "yil": 2023, "yariyil": 2, "aylik": 0.509796, "taban": 7.979320,  "yan": 0.161673, "seyyanen": 15965, "asgari": 13414.50, "kidem_tavani": 23489.83, "gv": [70000, 150000, 550000, 1900000],   "tesvik": 0.05, "not": "Temmuz Ara Zamlı"},
-    {"donem": "2024-H1", "yil": 2024, "yariyil": 1, "aylik": 0.760871, "taban": 11.909083, "yan": 0.241297, "seyyanen": 15965, "asgari": 20002.50, "kidem_tavani": 35058.58, "gv": [110000, 230000, 870000, 3000000],  "tesvik": 0.05, "not": "Tek Asgari Ücret"},
-    {"donem": "2024-H2", "yil": 2024, "yariyil": 2, "aylik": 0.907796, "taban": 14.208727, "yan": 0.287895, "seyyanen": 15965, "asgari": 20002.50, "kidem_tavani": 41828.42, "gv": [110000, 230000, 870000, 3000000],  "tesvik": 0.05, "not": "Tek Asgari Ücret"},
-    {"donem": "2025-H1", "yil": 2025, "yariyil": 1, "aylik": 1.012556, "taban": 15.848415, "yan": 0.321118, "seyyanen": 15965, "asgari": 26005.50, "kidem_tavani": 46655.43, "gv": [158000, 330000, 1200000, 4300000], "tesvik": 0.04, "not": "İmalat dışı %4 (imalat %5)"},
-    {"donem": "2025-H2", "yil": 2025, "yariyil": 2, "aylik": 1.170211, "taban": 18.316014, "yan": 0.371113, "seyyanen": 15965, "asgari": 26005.50, "kidem_tavani": 53919.68, "gv": [158000, 330000, 1200000, 4300000], "tesvik": 0.04, "not": "İmalat dışı %4 (imalat %5)"},
-    {"donem": "2026-H1", "yil": 2026, "yariyil": 1, "aylik": 1.298935, "taban": 21.330776, "yan": 0.411936, "seyyanen": 15965, "asgari": 33030.00, "kidem_tavani": 59850.00, "gv": [190000, 400000, 1500000, 5300000], "tesvik": 0.04, "not": "İmalat dışı %4 (imalat %5)"},
-    {"donem": "2026-H2", "yil": 2026, "yariyil": 2, "aylik": 1.575512, "taban": 25.794920, "yan": 0.499644, "seyyanen": 15965, "asgari": 33030.00, "kidem_tavani": 72594.45, "gv": [190000, 400000, 1500000, 5300000], "tesvik": 0.04, "not": "İmalat dışı %4 (imalat %5)"},
+    {"donem": "2022-H1", "yil": 2022, "yariyil": 1, "aylik": 0.235445, "taban": 3.685180,  "yan": 0.074667, "seyyanen": 0,     "asgari": 5004.00,  "kidem_tavani": 10848.59, "gv": [32000, 70000, 250000, 880000],     "tesvik": 0.05, "is_placeholder": False, "not": "İstisna 1. Yıl · Temmuz Ara Zamlı"},
+    {"donem": "2022-H2", "yil": 2022, "yariyil": 2, "aylik": 0.333603, "taban": 5.221530,  "yan": 0.105796, "seyyanen": 0,     "asgari": 6471.00,  "kidem_tavani": 15371.40, "gv": [32000, 70000, 250000, 880000],     "tesvik": 0.05, "is_placeholder": False, "not": "İstisna 1. Yıl · Temmuz Ara Zamlı"},
+    {"donem": "2023-H1", "yil": 2023, "yariyil": 1, "aylik": 0.433684, "taban": 6.787990,  "yan": 0.137535, "seyyanen": 0,     "asgari": 10008.00, "kidem_tavani": 19982.83, "gv": [70000, 150000, 550000, 1900000],   "tesvik": 0.05, "is_placeholder": False, "not": "Temmuz Ara Zamlı"},
+    {"donem": "2023-H2", "yil": 2023, "yariyil": 2, "aylik": 0.509796, "taban": 7.979320,  "yan": 0.161673, "seyyanen": 15965, "asgari": 13414.50, "kidem_tavani": 23489.83, "gv": [70000, 150000, 550000, 1900000],   "tesvik": 0.05, "is_placeholder": False, "not": "Temmuz Ara Zamlı"},
+    {"donem": "2024-H1", "yil": 2024, "yariyil": 1, "aylik": 0.760871, "taban": 11.909083, "yan": 0.241297, "seyyanen": 15965, "asgari": 20002.50, "kidem_tavani": 35058.58, "gv": [110000, 230000, 870000, 3000000],  "tesvik": 0.05, "is_placeholder": False, "not": "Tek Asgari Ücret"},
+    {"donem": "2024-H2", "yil": 2024, "yariyil": 2, "aylik": 0.907796, "taban": 14.208727, "yan": 0.287895, "seyyanen": 15965, "asgari": 20002.50, "kidem_tavani": 41828.42, "gv": [110000, 230000, 870000, 3000000],  "tesvik": 0.05, "is_placeholder": False, "not": "Tek Asgari Ücret"},
+    {"donem": "2025-H1", "yil": 2025, "yariyil": 1, "aylik": 1.012556, "taban": 15.848415, "yan": 0.321118, "seyyanen": 15965, "asgari": 26005.50, "kidem_tavani": 46655.43, "gv": [158000, 330000, 1200000, 4300000], "tesvik": 0.04, "is_placeholder": False, "not": "İmalat dışı %4 (imalat %5)"},
+    {"donem": "2025-H2", "yil": 2025, "yariyil": 2, "aylik": 1.170211, "taban": 18.316014, "yan": 0.371113, "seyyanen": 15965, "asgari": 26005.50, "kidem_tavani": 53919.68, "gv": [158000, 330000, 1200000, 4300000], "tesvik": 0.04, "is_placeholder": False, "not": "İmalat dışı %4 (imalat %5)"},
+    {"donem": "2026-H1", "yil": 2026, "yariyil": 1, "aylik": 1.298935, "taban": 21.330776, "yan": 0.411936, "seyyanen": 15965, "asgari": 33030.00, "kidem_tavani": 59850.00, "gv": [190000, 400000, 1500000, 5300000], "tesvik": 0.04, "is_placeholder": False, "not": "İmalat dışı %4 (imalat %5)"},
+    {"donem": "2026-H2", "yil": 2026, "yariyil": 2, "aylik": 1.575512, "taban": 25.794920, "yan": 0.499644, "seyyanen": 15965, "asgari": 33030.00, "kidem_tavani": 72594.45, "gv": [190000, 400000, 1500000, 5300000], "tesvik": 0.04, "is_placeholder": False, "not": "İmalat dışı %4 (imalat %5)"},
 ]
 
 
@@ -69,6 +98,271 @@ def setup_logging(stdout_only: bool = False) -> logging.Logger:
             pass
     return logger
 
+
+# ==============================================================================
+# 1. HTTP / HTML / PDF YARDIMCILARI VE RESMI KAYNAK AYRISTIRICILARI
+# ==============================================================================
+
+def http_get_bytes(url: str, timeout: int = 15) -> bytes:
+    ctx = ssl.create_default_context()
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) ExcelFlux-YasalSync/4.2",
+            "Accept": "text/html,application/xhtml+xml,application/pdf,*/*;q=0.8",
+            "Accept-Language": "tr-TR,tr;q=0.9,en;q=0.5",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        return resp.read()
+
+
+def html_to_text(raw: bytes) -> str:
+    txt = raw.decode("utf-8", errors="ignore")
+    txt = re.sub(r"<script\b[^>]*>[\s\S]*?</script>", " ", txt, flags=re.I)
+    txt = re.sub(r"<style\b[^>]*>[\s\S]*?</style>", " ", txt, flags=re.I)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = html_lib.unescape(txt)
+    txt = re.sub(r"\s+", " ", txt)
+    return txt.strip()
+
+
+def pdf_bytes_to_text(raw: bytes) -> str:
+    # 1) pdftotext (poppler-utils) varsa en temiz ciktiyi verir
+    if shutil.which("pdftotext"):
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+            tf.write(raw)
+            tmp_pdf = tf.name
+        try:
+            res = subprocess.run(["pdftotext", "-layout", tmp_pdf, "-"], capture_output=True, timeout=15)
+            if res.returncode == 0 and res.stdout:
+                return res.stdout.decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        finally:
+            try:
+                os.unlink(tmp_pdf)
+            except Exception:
+                pass
+    # 2) pypdf / pdfplumber varsa kullan
+    for mod in ("pypdf", "PyPDF2"):
+        try:
+            m = __import__(mod)
+            import io
+            reader = m.PdfReader(io.BytesIO(raw))
+            return "\n".join((p.extract_text() or "") for p in reader.pages)
+        except Exception:
+            pass
+    return ""
+
+
+def parse_tr_number(s: str) -> float | None:
+    s = s.strip().replace("\u00a0", "").replace(" ", "")
+    if not s:
+        return None
+    # Turkce: 72.594,45 veya 1,575512 | Ingilizce: 72594.45 veya 1.575512
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        s = s.replace(",", ".")
+    elif s.count(".") > 1:
+        s = s.replace(".", "")
+    elif "." in s:
+        # 190.000 gibi binlik ayrac mi yoksa 1.575512 ondalik mi?
+        left, right = s.split(".", 1)
+        if len(right) == 3 and len(left) >= 2 and int(left) >= 10:
+            s = left + right
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def parse_hmb_text(text: str, target_year: int, target_hy: int) -> dict:
+    """HMB Mali ve Sosyal Haklar Genelgesi metninden katsayilari ve kidem tavanini cikarir."""
+    found = {}
+    if str(target_year) not in text:
+        return found
+
+    # Yariyil eslesmesi kontrolu (H1: Ocak/01.01, H2: Temmuz/01.07)
+    hy_ok = (
+        any(k in text.lower() for k in (f"01/01/{target_year}", f"01.01.{target_year}", f"1/1/{target_year}", f"ocak {target_year}"))
+        if target_hy == 1
+        else any(k in text.lower() for k in (f"01/07/{target_year}", f"01.07.{target_year}", f"1/7/{target_year}", f"temmuz {target_year}"))
+    )
+    if not hy_ok:
+        return found
+
+    # Aylik katsayi
+    m_ay = re.search(r"ayl[ıi]k\s+katsay[ıi][^0-9]{0,60}([0-9]+[.,][0-9]{4,6})", text, flags=re.I)
+    if m_ay:
+        v = parse_tr_number(m_ay.group(1))
+        if v and 0.2 < v < 20:
+            found["aylik"] = round(v, 6)
+
+    # Taban aylik katsayisi
+    m_tab = re.search(r"taban\s+ayl[ıi][kğ][^\d]{0,60}([0-9]{1,3}[.,][0-9]{4,6})", text, flags=re.I)
+    if m_tab:
+        v = parse_tr_number(m_tab.group(1))
+        if v and 3 < v < 300:
+            found["taban"] = round(v, 6)
+
+    # Yan odeme katsayisi
+    m_yan = re.search(r"yan\s+[öo]deme\s+katsay[ıi][^\d]{0,60}([0-9]+[.,][0-9]{4,6})", text, flags=re.I)
+    if m_yan:
+        v = parse_tr_number(m_yan.group(1))
+        if v and 0.05 < v < 10:
+            found["yan"] = round(v, 6)
+
+    # Kidem tazminati tavani
+    m_kid = re.search(r"k[ıi]dem\s+tazminat[ıi]\s+(?:tavan[ıi]|y[ıi]ll[ıi]k\s+tavan[ıi]|azami)[^\d]{0,80}([0-9]{2,3}(?:\.[0-9]{3})*,[0-9]{2})", text, flags=re.I)
+    if m_kid:
+        v = parse_tr_number(m_kid.group(1))
+        if v and 10000 < v < 1000000:
+            found["kidem_tavani"] = round(v, 2)
+
+    return found
+
+
+def parse_csgb_text(text: str, target_year: int, prev_asgari: float) -> float | None:
+    """CSGB asgari ucret tablosundan hedef yilin brut asgari ucretini cikarir."""
+    # Hedef yil cevresinde brut asgari ucret ara
+    for m in re.finditer(rf"\b{target_year}\b", text):
+        window = text[max(0, m.start() - 40): min(len(text), m.end() + 260)]
+        if "brüt" not in window.lower() and "asgari" not in window.lower():
+            continue
+        nums = re.findall(r"\b([0-9]{2,3}\.[0-9]{3},[0-9]{2})\b", window)
+        candidates = []
+        for n in nums:
+            v = parse_tr_number(n)
+            if v and prev_asgari * 0.99 <= v <= prev_asgari * 1.90:
+                candidates.append(round(v, 2))
+        if candidates:
+            # Brut asgari ucret, netten her zaman buyuktur -> penceredeki en buyuk makul aday
+            return max(candidates)
+    return None
+
+
+def parse_gib_text(text: str, target_year: int, prev_gv: list[float]) -> list[float] | None:
+    """GIB gelir vergisi tarifesinden ucret gelirleri icin 4 dilim ust sinirini cikarir."""
+    if str(target_year) not in text:
+        return None
+    # Hedef yil gecen bolumde %15 / %20 / %27 / %35 / %40 cevresindeki 4 artan tutari bul
+    for m in re.finditer(rf"\b{target_year}\b", text):
+        window = text[m.start(): min(len(text), m.end() + 2500)]
+        if "%15" not in window and "15%" not in window:
+            continue
+        raw_nums = re.findall(r"\b([0-9]{1,3}(?:\.[0-9]{3}){1,2})\b", window)
+        vals = []
+        for rn in raw_nums:
+            v = parse_tr_number(rn)
+            if v and v >= prev_gv[0] * 0.99 and v <= prev_gv[3] * 2.2:
+                vals.append(int(round(v)))
+        # Artan 4'lu alt dizi ara (GVK 103 ucret tarifesi oran bantlariyla)
+        uniq = sorted(set(vals))
+        for i in range(len(uniq)):
+            g1 = uniq[i]
+            if not (prev_gv[0] * 0.99 <= g1 <= prev_gv[0] * 1.90):
+                continue
+            g2_cands = [x for x in uniq if prev_gv[1] * 0.99 <= x <= prev_gv[1] * 1.90 and x > g1 * 1.6]
+            g3_cands = [x for x in uniq if prev_gv[2] * 0.99 <= x <= prev_gv[2] * 1.90]
+            g4_cands = [x for x in uniq if prev_gv[3] * 0.99 <= x <= prev_gv[3] * 1.90]
+            if g2_cands and g3_cands and g4_cands:
+                # Ucret 3. dilimi, ucret disi 3. diliminden buyuktur -> max(g3_cands)
+                g2, g3, g4 = max(g2_cands), max(g3_cands), max(g4_cands)
+                if g1 < g2 < g3 < g4:
+                    return [g1, g2, g3, g4]
+    return None
+
+
+def scrape_official_sources(target_year: int, target_hy: int, prev: dict, pending: dict, logger: logging.Logger) -> dict:
+    """HMB, CSGB ve GIB resmi sayfalarini (ve ilgili PDF genelgeleri) tarayip pending sozlugunu doldurur."""
+    need_hmb = not all(k in pending for k in ("aylik", "taban", "yan", "kidem_tavani"))
+    need_csgb = "asgari" not in pending
+    need_gib = (target_hy == 1) and ("gv" not in pending)
+
+    # 1) HMB + Muhasebat + Resmi Gazete (HTML + linklenen PDF genelgeler)
+    if need_hmb:
+        for url in HMB_URLS:
+            try:
+                raw = http_get_bytes(url)
+                txt = html_to_text(raw)
+                res = parse_hmb_text(txt, target_year, target_hy)
+                if res:
+                    pending.update(res)
+                    logger.info(f"  [HMB-HTML] {url} -> {res}")
+                if all(k in pending for k in ("aylik", "taban", "yan", "kidem_tavani")):
+                    break
+                # Mali ve Sosyal Haklar / Katsayi PDF veya detay linklerini takip et
+                html_str = raw.decode("utf-8", errors="ignore")
+                links = re.findall(r'href=["\']([^"\']+)["\']', html_str, flags=re.I)
+                checked = 0
+                for lnk in links:
+                    low = lnk.lower()
+                    if any(k in low for k in ("mali-ve-sosyal", "mali_ve_sosyal", "katsayi", "kidem", str(target_year))):
+                        full_url = urllib.parse.urljoin(url, lnk)
+                        if checked >= 6:
+                            break
+                        checked += 1
+                        try:
+                            sub_raw = http_get_bytes(full_url, timeout=12)
+                            sub_txt = pdf_bytes_to_text(sub_raw) if low.endswith(".pdf") or sub_raw[:4] == b"%PDF" else html_to_text(sub_raw)
+                            sub_res = parse_hmb_text(sub_txt, target_year, target_hy)
+                            if sub_res:
+                                pending.update(sub_res)
+                                logger.info(f"  [HMB-DOC] {full_url} -> {sub_res}")
+                            if all(k in pending for k in ("aylik", "taban", "yan", "kidem_tavani")):
+                                break
+                        except Exception:
+                            continue
+                if all(k in pending for k in ("aylik", "taban", "yan", "kidem_tavani")):
+                    break
+            except Exception as e:
+                logger.info(f"  [HMB] {url} erisilemedi: {e}")
+
+    # 2) CSGB Asgari Ucret
+    if need_csgb:
+        for url in CSGB_URLS:
+            try:
+                raw = http_get_bytes(url)
+                txt = html_to_text(raw)
+                asg = parse_csgb_text(txt, target_year, float(prev["asgari"]))
+                if asg:
+                    pending["asgari"] = asg
+                    logger.info(f"  [CSGB] {url} -> asgari={asg}")
+                    break
+            except Exception as e:
+                logger.info(f"  [CSGB] {url} erisilemedi: {e}")
+        # Temmuz'da (H2) ara zam yapilmadiysa H1 asgari ucretini otomatik tasi
+        if target_hy == 2 and "asgari" not in pending:
+            pending["asgari"] = float(prev["asgari"])
+            logger.info(f"  [CSGB] H2 icin yeni ara zam bulunmadi; H1 asgari ucreti ({prev['asgari']}) korundu.")
+
+    # 3) GIB Gelir Vergisi Dilimleri
+    if need_gib:
+        for url in GIB_URLS:
+            try:
+                raw = http_get_bytes(url)
+                txt = html_to_text(raw)
+                gv = parse_gib_text(txt, target_year, [float(x) for x in prev["gv"]])
+                if gv:
+                    pending["gv"] = gv
+                    logger.info(f"  [GIB] {url} -> gv={gv}")
+                    break
+            except Exception as e:
+                logger.info(f"  [GIB] {url} erisilemedi: {e}")
+    elif target_hy == 2 and "gv" not in pending:
+        pending["gv"] = list(prev["gv"])
+
+    return pending
+
+
+# ==============================================================================
+# 2. MATEMATIKSEL GUVENLIK KAPILARI VE VERITABANI
+# ==============================================================================
 
 def validate_candidate(cand: dict, prev: dict | None = None) -> tuple[bool, str]:
     try:
@@ -128,6 +422,7 @@ def normalize_periods(periods: list[dict]) -> list[dict]:
         item["yariyil"] = int(p["yariyil"])
         item["seyyanen"] = int(p.get("seyyanen", 15965 if (item["yil"] > 2023 or (item["yil"] == 2023 and item["yariyil"] == 2)) else 0))
         item["tesvik"] = float(p.get("tesvik", 0.04 if item["yil"] >= 2025 else 0.05))
+        item["is_placeholder"] = bool(p.get("is_placeholder", False))
         item["not"] = str(p.get("not", "Otomatik güncel dönem"))
         by_key[key] = item
 
@@ -139,6 +434,7 @@ def normalize_periods(periods: list[dict]) -> list[dict]:
             ph = dict(by_key[k1])
             ph["donem"] = k2
             ph["yariyil"] = 2
+            ph["is_placeholder"] = True
             ph["not"] = "H1 yer tutucu (Temmuz açıklaması bekleniyor)"
             by_key[k2] = ph
 
@@ -154,11 +450,13 @@ def normalize_periods(periods: list[dict]) -> list[dict]:
 
 def load_local_db(db_path: Path) -> list[dict]:
     if db_path.is_file():
-        data = json.loads(db_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and "periods" in data:
-            return normalize_periods(data["periods"])
-        if isinstance(data, list):
-            return normalize_periods(data)
+        try:
+            data = json.loads(db_path.read_text(encoding="utf-8"))
+            plist = data["periods"] if isinstance(data, dict) and "periods" in data else data
+            if isinstance(plist, list) and plist and "yariyil" in plist[0]:
+                return normalize_periods(plist)
+        except Exception:
+            pass
     return normalize_periods(SEED_PERIODS)
 
 
@@ -174,24 +472,40 @@ def save_local_db(db_path: Path, periods: list[dict]):
     os.replace(tmp, db_path)
 
 
+def load_pending(path: Path, target_key: str) -> dict:
+    if path.is_file():
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(d, dict) and d.get("donem") == target_key:
+                return d
+        except Exception:
+            pass
+    return {"donem": target_key}
+
+
+def save_pending(path: Path, pending: dict):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(pending, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def fetch_github_periods(logger: logging.Logger) -> list[dict] | None:
     try:
-        req = urllib.request.Request(
-            GITHUB_JSON_URL,
-            headers={"User-Agent": f"ExcelFlux-YasalSync/{VERSION}"},
-        )
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            if resp.status != 200:
-                return None
-            raw = json.loads(resp.read().decode("utf-8"))
-        plist = raw["periods"] if isinstance(raw, dict) and "periods" in raw else raw
-        if not isinstance(plist, list) or not plist:
+        raw = http_get_bytes(GITHUB_JSON_URL, timeout=10)
+        data = json.loads(raw.decode("utf-8"))
+        plist = data["periods"] if isinstance(data, dict) and "periods" in data else data
+        if not isinstance(plist, list) or not plist or "yariyil" not in plist[0]:
             return None
         return normalize_periods(plist)
     except Exception as e:
         logger.info(f"GitHub JSON atlandi ({e}).")
         return None
 
+
+# ==============================================================================
+# 3. 3 EXCEL SABLONU GUNCELLEME MOTORU
+# ==============================================================================
 
 def copy_row_style(ws, src_row: int, dst_row: int, max_col: int):
     if ws.row_dimensions[src_row].height:
@@ -246,29 +560,24 @@ def update_brut_net(fp: Path, periods: list[dict], logger: logging.Logger) -> bo
     ws1 = wb["01_Yonetici_Ozeti"]
     ws2 = wb["02_Yasal_Parametreler"]
 
-    # Group by year
     by_year = {}
     for p in periods:
-        y = p["yil"]
-        by_year.setdefault(y, {})[p["yariyil"]] = p
+        by_year.setdefault(p["yil"], {})[p["yariyil"]] = p
     years = sorted(by_year.keys())
     min_y, max_y = years[0], years[-1]
 
-    # Locate historical table start row (where A == 2022)
     start_row = 27
     for r in range(20, ws2.max_row + 5):
         if ws2.cell(r, 1).value == 2022:
             start_row = r
             break
 
-    # Detect current end row
     old_end = start_row
     while isinstance(ws2.cell(old_end, 1).value, (int, float)) and 2020 <= int(ws2.cell(old_end, 1).value) <= 2050:
         old_end += 1
     old_end -= 1
     old_max_y = int(ws2.cell(old_end, 1).value) if old_end >= start_row else max_y
 
-    # Write yearly rows
     for idx, y in enumerate(years):
         r = start_row + idx
         if r > old_end:
@@ -287,7 +596,6 @@ def update_brut_net(fp: Path, periods: list[dict], logger: logging.Logger) -> bo
 
     new_end = start_row + len(years) - 1
 
-    # Expand all $X$27:$X$old_end ranges across all sheets
     range_pat = re.compile(rf"(\$?[A-I]\$?{start_row}:\$?[A-I]\$?){old_end}(?!\d)")
     for sn in wb.sheetnames:
         ws = wb[sn]
@@ -299,7 +607,6 @@ def update_brut_net(fp: Path, periods: list[dict], logger: logging.Logger) -> bo
                     if nv != v:
                         ws.cell(r, c).value = nv
 
-    # Detect year cell on 01_Yonetici_Ozeti (C9 in v2.2, C8 in v2.0/v2.1)
     year_coord = "C9"
     for cand_coord in ("C9", "C8"):
         lbl = str(ws1[f"A{cand_coord[1:]}"].value or "")
@@ -311,13 +618,11 @@ def update_brut_net(fp: Path, periods: list[dict], logger: logging.Logger) -> bo
     if ws1[year_coord].value == old_max_y and max_y > old_max_y:
         ws1[year_coord].value = max_y
 
-    # Update DataValidation for year cell
     for dv in ws1.data_validations.dataValidation:
         if dv.type == "list" and year_coord in str(dv.sqref):
             dv.formula1 = f"='02_Yasal_Parametreler'!$A${start_row}:$A${new_end}"
             dv.prompt = f"{min_y}–{max_y} arasından yıl seçiniz."
 
-    # Update title year range text if present
     for sn in wb.sheetnames:
         a1 = wb[sn]["A1"].value
         if isinstance(a1, str) and "2022–" in a1:
@@ -336,14 +641,12 @@ def update_memur(fp: Path, periods: list[dict], logger: logging.Logger) -> bool:
     ws1 = wb["01_Yonetici_Ozeti"]
     ws3 = wb["03_Yasal_Parametreler"]
 
-    # Find historical table start row (where A == "2022-H1")
     start_row = None
     for r in range(100, ws3.max_row + 5):
         if str(ws3.cell(r, 1).value or "").strip() == "2022-H1":
             start_row = r
             break
     if start_row is None:
-        logger.warning(f"  [MEMUR] {fp.name} icinde 2022-H1 tablosu bulunamadi, atlandi.")
         return False
 
     old_end = start_row
@@ -351,14 +654,12 @@ def update_memur(fp: Path, periods: list[dict], logger: logging.Logger) -> bool:
         old_end += 1
     old_end -= 1
 
-    # Find old unique years range in col L (if present)
     old_y_end = start_row
     while isinstance(ws3.cell(old_y_end, 12).value, (int, float)) and 2020 <= int(ws3.cell(old_y_end, 12).value) <= 2050:
         old_y_end += 1
     old_y_end -= 1
     old_max_y = int(ws3.cell(old_y_end, 12).value) if old_y_end >= start_row else periods[-1]["yil"]
 
-    # Write half-year rows
     for idx, p in enumerate(periods):
         r = start_row + idx
         if r > old_end:
@@ -386,7 +687,6 @@ def update_memur(fp: Path, periods: list[dict], logger: logging.Logger) -> bool:
         ws3.cell(r, 12, y)
     new_y_end = start_row + len(years) - 1
 
-    # Expand formulas referencing start_row:old_end and L start_row:old_y_end
     pat_p = re.compile(rf"(\$?[A-K]\$?{start_row}:\$?[A-K]\$?){old_end}(?!\d)")
     pat_y = re.compile(rf"(\$?L\$?{start_row}:\$?L\$?){old_y_end}(?!\d)")
     for sn in wb.sheetnames:
@@ -401,7 +701,6 @@ def update_memur(fp: Path, periods: list[dict], logger: logging.Logger) -> bool:
                     if nv != v:
                         ws.cell(r, c).value = nv
 
-    # Update 01_Yonetici_Ozeti!C14 DV & label
     for dv in ws1.data_validations.dataValidation:
         if dv.type == "list" and "C14" in str(dv.sqref):
             dv.formula1 = f"='03_Yasal_Parametreler'!$L${start_row}:$L${new_y_end}"
@@ -427,7 +726,6 @@ def update_kidem(fp: Path, periods: list[dict], logger: logging.Logger) -> bool:
             start_row = r
             break
     if start_row is None:
-        logger.warning(f"  [KIDEM] {fp.name} icinde 2022-H1 tablosu bulunamadi, atlandi.")
         return False
 
     old_end = start_row
@@ -435,7 +733,6 @@ def update_kidem(fp: Path, periods: list[dict], logger: logging.Logger) -> bool:
         old_end += 1
     old_end -= 1
 
-    # Detect column layout from header row (start_row - 1)
     hdrs = [str(ws2.cell(start_row - 1, c).value or "").lower() for c in range(1, ws2.max_column + 1)]
     for idx, p in enumerate(periods):
         r = start_row + idx
@@ -463,7 +760,6 @@ def update_kidem(fp: Path, periods: list[dict], logger: logging.Logger) -> bool:
 
     new_end = start_row + len(periods) - 1
 
-    # Expand all ranges pointing to 02_Yasal_Parametreler rows start_row:old_end
     pat_rng = re.compile(rf"(\$?[A-J]\$?{start_row}:\$?[A-J]\$?){old_end}(?!\d)")
     pat_last = re.compile(rf"('02_Yasal_Parametreler'!\$?[A-J]\$?){old_end}(?!\d)")
     for sn in wb.sheetnames:
@@ -499,17 +795,43 @@ def sync_directory(d: Path, periods: list[dict], logger: logging.Logger) -> int:
     return count
 
 
+def run_parser_self_test(logger: logging.Logger) -> bool:
+    sample_hmb = (
+        "01/01/2027 - 30/06/2027 döneminde geçerli Mali ve Sosyal Haklar Genelgesi: "
+        "Aylık katsayısı (1,859104), memuriyet taban aylığı göstergesine uygulanacak "
+        "taban aylık katsayısı (30,438005), iş güçlüğü yan ödeme katsayısı (0,589580) olarak "
+        "belirlenmiştir. 01/01/2027 tarihinden itibaren kıdem tazminatı tavanı 85.661,45 TL'dir."
+    )
+    sample_csgb = "2027 Yılı Brüt Asgari Ücret: 40.000,00 TL, Net Asgari Ücret: 34.000,00 TL"
+    sample_gib = (
+        "2027 Yılı Gelir Vergisi Tarifesi (Ücret Gelirleri): "
+        "230.000 TL'ye kadar %15, 490.000 TL'nin 230.000 TL'si için %20, "
+        "1.850.000 TL'nin (ücret gelirlerinde) 490.000 TL'si için %27, "
+        "6.500.000 TL'nin 1.850.000 TL'si için %35, 6.500.000 TL'den fazlası %40."
+    )
+    prev = SEED_PERIODS[-1]
+    hmb = parse_hmb_text(sample_hmb, 2027, 1)
+    asg = parse_csgb_text(sample_csgb, 2027, prev["asgari"])
+    gv = parse_gib_text(sample_gib, 2027, prev["gv"])
+    cand = {
+        "yil": 2027, "yariyil": 1, "asgari": asg, "gv": gv,
+        "tesvik": 0.04, "seyyanen": 15965, "is_placeholder": False, **hmb
+    }
+    ok, msg = validate_candidate(cand, prev)
+    assert ok and hmb["aylik"] == 1.859104 and hmb["kidem_tavani"] == 85661.45 and asg == 40000.0 and gv == [230000, 490000, 1850000, 6500000], f"Parser test failed: {cand} / {msg}"
+    logger.info(f"PASS PARSER-SELF-TEST | HMB={hmb} | CSGB={asg} | GIB={gv} | validate={msg}")
+    return True
+
+
 def run_2027_simulation(dirs: list[Path], periods: list[dict], logger: logging.Logger) -> bool:
-    sim_periods = list(periods) + [
-        {
-            "donem": "2027-H1", "yil": 2027, "yariyil": 1,
-            "aylik": 1.859104, "taban": 30.438005, "yan": 0.589580,
-            "seyyanen": 15965, "asgari": 40000.00, "kidem_tavani": 85661.45,
-            "gv": [230000, 490000, 1850000, 6500000], "tesvik": 0.04,
-            "not": "2027-H1 Simülasyon Testi",
-        }
-    ]
-    sim_periods = normalize_periods(sim_periods)
+    run_parser_self_test(logger)
+    sim_periods = normalize_periods(list(periods) + [{
+        "donem": "2027-H1", "yil": 2027, "yariyil": 1,
+        "aylik": 1.859104, "taban": 30.438005, "yan": 0.589580,
+        "seyyanen": 15965, "asgari": 40000.00, "kidem_tavani": 85661.45,
+        "gv": [230000, 490000, 1850000, 6500000], "tesvik": 0.04,
+        "is_placeholder": False, "not": "2027-H1 Simülasyon Testi",
+    }])
     with tempfile.TemporaryDirectory(prefix="ef-sim2027-") as td:
         td_path = Path(td)
         copied = 0
@@ -532,9 +854,9 @@ def run_2027_simulation(dirs: list[Path], periods: list[dict], logger: logging.L
 
 
 def main():
-    parser = argparse.ArgumentParser(description=f"ExcelFlux Yasal Parametre Guncelleyici {VERSION}")
-    parser.add_argument("--simulate-2027", action="store_true", help="Canli dosyalara dokunmadan /tmp uzerinde 2027-H1/H2 simulasyonu calistirir")
-    parser.add_argument("--no-remote", action="store_true", help="GitHub/resmi uzak kaynak sorgusunu atlar")
+    parser = argparse.ArgumentParser(description=f"ExcelFlux Tam Otomatik Yasal Parametre Guncelleyici {VERSION}")
+    parser.add_argument("--simulate-2027", action="store_true", help="Parser + 2027-H1/H2 Excel simulasyonu (/tmp, canliya dokunmaz)")
+    parser.add_argument("--no-remote", action="store_true", help="Uzak kaynak sorgusunu atlar")
     parser.add_argument("--dir", action="append", help="Ozel hedef klasor (test icin)")
     parser.add_argument("--db", help="Ozel JSON veritabani yolu")
     args = parser.parse_args()
@@ -544,19 +866,67 @@ def main():
     dirs = [Path(x) for x in args.dir] if args.dir else TARGET_DIRS
 
     periods = load_local_db(db_path)
-    new_fetched = False
-
-    if not args.no_remote and not args.simulate_2027:
-        gh_periods = fetch_github_periods(logger)
-        if gh_periods and len(gh_periods) >= len(periods):
-            if gh_periods != periods:
-                periods = gh_periods
-                new_fetched = True
-                logger.info(f"GitHub JSON uzerinden guncel donemler alindi ({periods[0]['donem']}..{periods[-1]['donem']}).")
 
     if args.simulate_2027:
         ok = run_2027_simulation(dirs, periods, logger)
         sys.exit(0 if ok else 1)
+
+    now = datetime.datetime.now()
+    target_year = now.year
+    target_hy = 1 if now.month <= 6 else 2
+    target_key = f"{target_year}-H{target_hy}"
+
+    existing = {p["donem"]: p for p in periods}
+    need_fetch = (target_key not in existing) or bool(existing[target_key].get("is_placeholder", False))
+    new_fetched = False
+
+    if not args.no_remote and need_fetch:
+        logger.info(f"Hedef donem ({target_key}) eksik/yer tutucu -> resmi kaynaklar (HMB, CSGB, GIB) taraniyor...")
+        prev = periods[-1]
+        if target_key in existing and len(periods) >= 2:
+            prev = periods[-2]
+        pending = load_pending(PENDING_PATH, target_key)
+        pending = scrape_official_sources(target_year, target_hy, prev, pending, logger)
+        save_pending(PENDING_PATH, pending)
+
+        req_keys = ("aylik", "taban", "yan", "kidem_tavani", "asgari", "gv")
+        if all(k in pending for k in req_keys):
+            cand = {
+                "donem": target_key,
+                "yil": target_year,
+                "yariyil": target_hy,
+                "aylik": pending["aylik"],
+                "taban": pending["taban"],
+                "yan": pending["yan"],
+                "seyyanen": int(prev.get("seyyanen", 15965)),
+                "asgari": pending["asgari"],
+                "kidem_tavani": pending["kidem_tavani"],
+                "gv": pending["gv"],
+                "tesvik": float(prev.get("tesvik", 0.04)),
+                "is_placeholder": False,
+                "not": f"Resmi kaynaklardan otomatik cekildi ({now.strftime('%Y-%m-%d')})",
+            }
+            ok, msg = validate_candidate(cand, prev)
+            if ok:
+                updated_list = [p for p in periods if p["donem"] != target_key] + [cand]
+                periods = normalize_periods(updated_list)
+                new_fetched = True
+                logger.info(f"RESMI KAYNAK DOGRULANDI ve EKLENDI: {target_key}")
+            else:
+                logger.warning(f"Resmi aday {target_key} guvenlik kapisindan gecemedi ({msg}); canli dosyalar korundu.")
+        else:
+            missing = [k for k in req_keys if k not in pending]
+            logger.info(f"{target_key} henuz tamamlanmadi (beklenen alanlar: {missing}); sonraki zamanlayici turunda tekrar denenecek.")
+
+        # Ikincil yedek: GitHub JSON daha yeni dogrulanmis donem iceriyorsa al
+        if not new_fetched:
+            gh = fetch_github_periods(logger)
+            if gh and any(p["donem"] == target_key and not p.get("is_placeholder") for p in gh):
+                periods = gh
+                new_fetched = True
+                logger.info(f"GitHub JSON uzerinden {target_key} alindi.")
+    elif not need_fetch:
+        logger.info(f"Hedef donem ({target_key}) veritabaninda zaten mevcut.")
 
     save_local_db(db_path, periods)
     total_updated = 0

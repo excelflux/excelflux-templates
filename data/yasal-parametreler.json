@@ -1,6 +1,6 @@
 {
-  "schema_version": "v4.1",
-  "updated_at_utc": "2026-12-07T18:38:47Z",
+  "schema_version": "v4.2",
+  "updated_at_utc": "2026-12-07T18:56:45Z",
   "periods": [
     {
       "donem": "2022-H1",
@@ -19,7 +19,8 @@
         880000
       ],
       "tesvik": 0.05,
-      "not": "İstisna 1. Yıl · Temmuz Ara Zamlı"
+      "not": "İstisna 1. Yıl · Temmuz Ara Zamlı",
+      "is_placeholder": false
     },
     {
       "donem": "2022-H2",
@@ -38,7 +39,8 @@
         880000
       ],
       "tesvik": 0.05,
-      "not": "İstisna 1. Yıl · Temmuz Ara Zamlı"
+      "not": "İstisna 1. Yıl · Temmuz Ara Zamlı",
+      "is_placeholder": false
     },
     {
       "donem": "2023-H1",
@@ -57,7 +59,8 @@
         1900000
       ],
       "tesvik": 0.05,
-      "not": "Temmuz Ara Zamlı"
+      "not": "Temmuz Ara Zamlı",
+      "is_placeholder": false
     },
     {
       "donem": "2023-H2",
@@ -76,7 +79,8 @@
         1900000
       ],
       "tesvik": 0.05,
-      "not": "Temmuz Ara Zamlı"
+      "not": "Temmuz Ara Zamlı",
+      "is_placeholder": false
     },
     {
       "donem": "2024-H1",
@@ -95,7 +99,8 @@
         3000000
       ],
       "tesvik": 0.05,
-      "not": "Tek Asgari Ücret"
+      "not": "Tek Asgari Ücret",
+      "is_placeholder": false
     },
     {
       "donem": "2024-H2",
@@ -114,7 +119,8 @@
         3000000
       ],
       "tesvik": 0.05,
-      "not": "Tek Asgari Ücret"
+      "not": "Tek Asgari Ücret",
+      "is_placeholder": false
     },
     {
       "donem": "2025-H1",
@@ -133,7 +139,8 @@
         4300000
       ],
       "tesvik": 0.04,
-      "not": "İmalat dışı %4 (imalat %5)"
+      "not": "İmalat dışı %4 (imalat %5)",
+      "is_placeholder": false
     },
     {
       "donem": "2025-H2",
@@ -152,7 +159,8 @@
         4300000
       ],
       "tesvik": 0.04,
-      "not": "İmalat dışı %4 (imalat %5)"
+      "not": "İmalat dışı %4 (imalat %5)",
+      "is_placeholder": false
     },
     {
       "donem": "2026-H1",
@@ -171,7 +179,8 @@
         5300000
       ],
       "tesvik": 0.04,
-      "not": "İmalat dışı %4 (imalat %5)"
+      "not": "İmalat dışı %4 (imalat %5)",
+      "is_placeholder": false
     },
     {
       "donem": "2026-H2",
@@ -190,7 +199,8 @@
         5300000
       ],
       "tesvik": 0.04,
-      "not": "İmalat dışı %4 (imalat %5)"
+      "not": "İmalat dışı %4 (imalat %5)",
+      "is_placeholder": false
     }
   ]
 }
