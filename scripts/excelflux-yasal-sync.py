@@ -37,7 +37,7 @@ import urllib.request
 from pathlib import Path
 import openpyxl
 
-VERSION = "v4.2"
+VERSION = "v4.5"
 DB_PATH = Path("/var/lib/excelflux/yasal-parametreler.json")
 PENDING_PATH = Path("/var/lib/excelflux/pending-period.json")
 LOG_PATH = Path("/var/log/excelflux-yasal-sync.log")
@@ -278,91 +278,335 @@ def parse_gib_text(text: str, target_year: int, prev_gv: list[float]) -> list[fl
     return None
 
 
-def scrape_official_sources(target_year: int, target_hy: int, prev: dict, pending: dict, logger: logging.Logger) -> dict:
-    """HMB, CSGB ve GIB resmi sayfalarini (ve ilgili PDF genelgeleri) tarayip pending sozlugunu doldurur."""
+def _decode_tr_bytes(raw: bytes) -> str:
+    head = raw[:1024].decode("ascii", errors="ignore").lower()
+    if "windows-1254" in head or "iso-8859-9" in head:
+        return raw.decode("cp1254", errors="ignore")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1254", errors="ignore")
+
+
+def _doc_bytes_to_text(raw: bytes, url: str = "") -> str:
+    if raw[:4] == b"%PDF" or url.lower().split("?")[0].endswith(".pdf"):
+        return pdf_bytes_to_text(raw)
+    txt = _decode_tr_bytes(raw)
+    txt = re.sub(r"<(script|style|noscript)\b[^>]*>[\s\S]*?</\1>", " ", txt, flags=re.I)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = txt.replace("&nbsp;", " ").replace("&amp;", "&").replace("&quot;", '"')
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _parse_asgari_any(text: str, target_year: int, prev_asgari: float) -> float | None:
+    val = parse_csgb_text(text, target_year, prev_asgari)
+    if val:
+        return val
+    low = text.lower()
+    if "asgari" not in low or str(target_year) not in low:
+        return None
+    for pat in (
+        r"(?:bir\s+)?g[uü]nl[uü]k[^0-9]{0,90}(\d{1,2}\.\d{3}[,\.]\d{2})",
+        r"g[uü]nl[uü]k[^0-9]{0,90}(\d{3,4}[,\.]\d{2})\s*(?:t[uü]rk\s*liras|tl)",
+    ):
+        for m in re.finditer(pat, low, flags=re.I):
+            daily = parse_tr_number(m.group(1))
+            if daily and 400.0 <= daily <= 10000.0:
+                monthly = round(daily * 30.0, 2)
+                if prev_asgari * 0.99 <= monthly <= prev_asgari * 1.90:
+                    return monthly
+    for m in re.finditer(r"br[uü]t[^0-9]{0,60}(\d{2}\.\d{3}(?:,\d{2})?)", low, flags=re.I):
+        monthly = parse_tr_number(m.group(1))
+        if monthly and prev_asgari * 0.99 <= monthly <= prev_asgari * 1.90:
+            return monthly
+    return None
+
+
+def _is_official_gov_url(url: str) -> bool:
+    try:
+        host = urllib.parse.urlparse(url).netloc.lower()
+    except Exception:
+        return False
+    allowed = (
+        "resmigazete.gov.tr", "csgb.gov.tr", "gib.gov.tr",
+        "hmb.gov.tr", "mevzuat.gov.tr",
+    )
+    return any(host == d or host.endswith("." + d) for d in allowed)
+
+
+def _discover_urls_via_search(query: str, max_urls: int = 5) -> list[str]:
+    import xml.etree.ElementTree as ET
+    found = []
+    q_enc = urllib.parse.quote_plus(query)
+    try:
+        raw = http_get_bytes(f"https://www.bing.com/search?format=rss&q={q_enc}", timeout=8)
+        root = ET.fromstring(raw)
+        for item in root.findall(".//item/link"):
+            u = (item.text or "").strip()
+            if u and _is_official_gov_url(u) and u not in found:
+                found.append(u)
+                if len(found) >= max_urls:
+                    return found
+    except Exception:
+        pass
+    try:
+        raw = http_get_bytes(f"https://html.duckduckgo.com/html/?q={q_enc}", timeout=8)
+        html = raw.decode("utf-8", errors="ignore")
+        for m in re.finditer(r'uddg=([^&\x22\x27]+)', html):
+            u = urllib.parse.unquote(m.group(1))
+            if u and _is_official_gov_url(u) and u not in found:
+                found.append(u)
+                if len(found) >= max_urls:
+                    return found
+    except Exception:
+        pass
+    return found
+
+
+def _scan_resmigazete_archive(
+    target_year: int, target_hy: int, prev: dict, pending: dict,
+    need_hmb: bool, need_csgb: bool, need_gib: bool, logger: logging.Logger, days_back: int = 16
+) -> None:
+    today = datetime.date.today()
+    for offset in range(days_back):
+        if not (need_hmb or need_csgb or need_gib):
+            break
+        d = today - datetime.timedelta(days=offset)
+        idx_url = f"https://www.resmigazete.gov.tr/eskiler/{d.year}/{d.month:02d}/{d.strftime('%Y%m%d')}.htm"
+        try:
+            raw = http_get_bytes(idx_url, timeout=6)
+        except Exception:
+            continue
+        html = _decode_tr_bytes(raw)
+        anchors = re.findall(r'<a\b[^>]*href=[\x22\x27]([^\x22\x27]+)[\x22\x27][^>]*>([\s\S]*?)</a>', html, flags=re.I)
+        for href, label_html in anchors:
+            label = re.sub(r"<[^>]+>", " ", label_html)
+            label_low = re.sub(r"\s+", " ", label).strip().lower()
+            full_url = urllib.parse.urljoin(idx_url, href)
+
+            if need_csgb and ("asgari" in label_low and ("tespit" in label_low or "ücret" in label_low or "ucret" in label_low)):
+                try:
+                    sub_txt = _doc_bytes_to_text(http_get_bytes(full_url, timeout=8), full_url)
+                    asg = _parse_asgari_any(sub_txt, target_year, float(prev["asgari"]))
+                    if asg:
+                        pending["asgari"] = asg
+                        need_csgb = False
+                        logger.info(f"  [RG-ARSIV:ASGARI] {full_url} -> asgari={asg}")
+                except Exception:
+                    pass
+
+            if need_gib and ("gelir vergisi genel tebli" in label_low or ("gelir vergisi" in label_low and "tarife" in label_low)):
+                try:
+                    sub_txt = _doc_bytes_to_text(http_get_bytes(full_url, timeout=8), full_url)
+                    gv = parse_gib_text(sub_txt, target_year, [float(x) for x in prev["gv"]])
+                    if gv:
+                        pending["gv"] = gv
+                        need_gib = False
+                        logger.info(f"  [RG-ARSIV:GIB] {full_url} -> gv={gv}")
+                except Exception:
+                    pass
+
+            if need_hmb and ("mali ve sosyal hak" in label_low or "kıdem tazminat" in label_low or "kidem tazminat" in label_low):
+                try:
+                    sub_txt = _doc_bytes_to_text(http_get_bytes(full_url, timeout=8), full_url)
+                    res = parse_hmb_text(sub_txt, target_year, target_hy)
+                    if res:
+                        pending.update(res)
+                        logger.info(f"  [RG-ARSIV:HMB] {full_url} -> {res}")
+                        if all(k in pending for k in ("aylik", "taban", "yan", "kidem_tavani")):
+                            need_hmb = False
+                except Exception:
+                    pass
+
+
+def scrape_official_sources(target_year: int, target_hy: int, prev: dict, pending: dict, logger: logging.Logger, is_watchdog: bool = False) -> dict:
+    """3 katmanli organik resmi kaynak tarayici (Kurum Hub + Resmi Gazete Arsivi + gov.tr Arama Kesfi)."""
     need_hmb = not all(k in pending for k in ("aylik", "taban", "yan", "kidem_tavani"))
     need_csgb = "asgari" not in pending
     need_gib = (target_hy == 1) and ("gv" not in pending)
 
-    # 1) HMB + Muhasebat + Resmi Gazete (HTML + linklenen PDF genelgeler)
     if need_hmb:
-        for url in HMB_URLS:
+        ay_slug = "ocak" if target_hy == 1 else "temmuz"
+        hmb_candidates = [
+            f"https://www.hmb.gov.tr/duyuru/{target_year}-yili-{ay_slug}-ayina-ait-mali-ve-sosyal-haklara-iliskin-genelge",
+            "https://www.hmb.gov.tr/duyurular",
+            "https://muhasebat.hmb.gov.tr/duyurular",
+        ]
+        for url in hmb_candidates:
             try:
-                raw = http_get_bytes(url)
-                txt = html_to_text(raw)
+                raw = http_get_bytes(url, timeout=8)
+                txt = _doc_bytes_to_text(raw, url)
                 res = parse_hmb_text(txt, target_year, target_hy)
                 if res:
                     pending.update(res)
-                    logger.info(f"  [HMB-HTML] {url} -> {res}")
+                    logger.info(f"  [HMB] {url} -> {res}")
                 if all(k in pending for k in ("aylik", "taban", "yan", "kidem_tavani")):
+                    need_hmb = False
                     break
-                # Mali ve Sosyal Haklar / Katsayi PDF veya detay linklerini takip et
-                html_str = raw.decode("utf-8", errors="ignore")
-                links = re.findall(r'href=["\']([^"\']+)["\']', html_str, flags=re.I)
+                html_str = _decode_tr_bytes(raw)
                 checked = 0
-                for lnk in links:
+                for lnk in re.findall(r'href=[\x22\x27]([^\x22\x27]+)[\x22\x27]', html_str, flags=re.I):
                     low = lnk.lower()
                     if any(k in low for k in ("mali-ve-sosyal", "mali_ve_sosyal", "katsayi", "kidem", str(target_year))):
                         full_url = urllib.parse.urljoin(url, lnk)
-                        if checked >= 6:
-                            break
+                        if not _is_official_gov_url(full_url) or checked >= 5:
+                            continue
                         checked += 1
                         try:
-                            sub_raw = http_get_bytes(full_url, timeout=12)
-                            sub_txt = pdf_bytes_to_text(sub_raw) if low.endswith(".pdf") or sub_raw[:4] == b"%PDF" else html_to_text(sub_raw)
-                            sub_res = parse_hmb_text(sub_txt, target_year, target_hy)
+                            sub_raw = http_get_bytes(full_url, timeout=8)
+                            sub_res = parse_hmb_text(_doc_bytes_to_text(sub_raw, full_url), target_year, target_hy)
                             if sub_res:
                                 pending.update(sub_res)
                                 logger.info(f"  [HMB-DOC] {full_url} -> {sub_res}")
                             if all(k in pending for k in ("aylik", "taban", "yan", "kidem_tavani")):
+                                need_hmb = False
                                 break
                         except Exception:
                             continue
-                if all(k in pending for k in ("aylik", "taban", "yan", "kidem_tavani")):
+                if not need_hmb:
                     break
             except Exception as e:
-                logger.info(f"  [HMB] {url} erisilemedi: {e}")
+                logger.info(f"  [HMB] {url} atlandi: {e}")
 
-    # 2) CSGB Asgari Ucret
     if need_csgb:
-        for url in CSGB_URLS:
+        csgb_candidates = [
+            "https://www.csgb.gov.tr/cgm/haberler/",
+            "https://www.csgb.gov.tr/haberler/",
+            "https://www.csgb.gov.tr/duyurular/",
+            "https://www.csgb.gov.tr/",
+        ]
+        for url in csgb_candidates:
             try:
-                raw = http_get_bytes(url)
-                txt = html_to_text(raw)
-                asg = parse_csgb_text(txt, target_year, float(prev["asgari"]))
+                raw = http_get_bytes(url, timeout=8)
+                txt = _doc_bytes_to_text(raw, url)
+                asg = _parse_asgari_any(txt, target_year, float(prev["asgari"]))
                 if asg:
                     pending["asgari"] = asg
+                    need_csgb = False
                     logger.info(f"  [CSGB] {url} -> asgari={asg}")
                     break
+                html_str = _decode_tr_bytes(raw)
+                checked = 0
+                for lnk in re.findall(r'href=[\x22\x27]([^\x22\x27]+)[\x22\x27]', html_str, flags=re.I):
+                    low = lnk.lower()
+                    if "asgari" in low or (str(target_year) in low and ("ucret" in low or "bulten" in low or ".pdf" in low)):
+                        full_url = urllib.parse.urljoin(url, lnk)
+                        if not _is_official_gov_url(full_url) or checked >= 5:
+                            continue
+                        checked += 1
+                        try:
+                            sub_raw = http_get_bytes(full_url, timeout=8)
+                            asg2 = _parse_asgari_any(_doc_bytes_to_text(sub_raw, full_url), target_year, float(prev["asgari"]))
+                            if asg2:
+                                pending["asgari"] = asg2
+                                need_csgb = False
+                                logger.info(f"  [CSGB-DOC] {full_url} -> asgari={asg2}")
+                                break
+                        except Exception:
+                            continue
+                if not need_csgb:
+                    break
             except Exception as e:
-                logger.info(f"  [CSGB] {url} erisilemedi: {e}")
-        # Temmuz'da (H2) ara zam yapilmadiysa H1 asgari ucretini otomatik tasi
-        if target_hy == 2 and "asgari" not in pending:
-            pending["asgari"] = float(prev["asgari"])
-            logger.info(f"  [CSGB] H2 icin yeni ara zam bulunmadi; H1 asgari ucreti ({prev['asgari']}) korundu.")
+                logger.info(f"  [CSGB] {url} atlandi: {e}")
 
-    # 3) GIB Gelir Vergisi Dilimleri
     if need_gib:
-        for url in GIB_URLS:
+        gib_candidates = [
+            f"https://cdn.gib.gov.tr/api/gibportal-file/file/getFileResources?objectKey=arsiv/yardim-kaynaklar/yararli-bilgiler/gelir-vergisi-tarifeleri/gelir-vergisi-tarifesi-{target_year}.pdf",
+            "https://www.gib.gov.tr/yardim-ve-kaynaklar/yararli-bilgiler/gelir-vergisi-tarifeleri",
+            "https://www.gib.gov.tr/mevzuat",
+        ]
+        for url in gib_candidates:
             try:
-                raw = http_get_bytes(url)
-                txt = html_to_text(raw)
+                raw = http_get_bytes(url, timeout=8)
+                txt = _doc_bytes_to_text(raw, url)
                 gv = parse_gib_text(txt, target_year, [float(x) for x in prev["gv"]])
                 if gv:
                     pending["gv"] = gv
+                    need_gib = False
                     logger.info(f"  [GIB] {url} -> gv={gv}")
                     break
+                if raw[:4] != b"%PDF":
+                    html_str = _decode_tr_bytes(raw)
+                    checked = 0
+                    for lnk in re.findall(r'href=[\x22\x27]([^\x22\x27]+)[\x22\x27]', html_str, flags=re.I):
+                        low = lnk.lower()
+                        if any(k in low for k in ("gelir-vergisi-tarife", "vergi-tarife", f"tarifesi-{target_year}")):
+                            full_url = urllib.parse.urljoin(url, lnk)
+                            if not _is_official_gov_url(full_url) or checked >= 5:
+                                continue
+                            checked += 1
+                            try:
+                                sub_raw = http_get_bytes(full_url, timeout=8)
+                                gv2 = parse_gib_text(_doc_bytes_to_text(sub_raw, full_url), target_year, [float(x) for x in prev["gv"]])
+                                if gv2:
+                                    pending["gv"] = gv2
+                                    need_gib = False
+                                    logger.info(f"  [GIB-DOC] {full_url} -> gv={gv2}")
+                                    break
+                            except Exception:
+                                continue
+                if not need_gib:
+                    break
             except Exception as e:
-                logger.info(f"  [GIB] {url} erisilemedi: {e}")
-    elif target_hy == 2 and "gv" not in pending:
+                logger.info(f"  [GIB] {url} atlandi: {e}")
+
+    # KATMAN 2: Resmi Gazete Gunluk Arsiv Tarayici (Son 16 gun)
+    need_hmb = not all(k in pending for k in ("aylik", "taban", "yan", "kidem_tavani"))
+    need_csgb = "asgari" not in pending
+    need_gib = (target_hy == 1) and ("gv" not in pending)
+    if need_hmb or need_csgb or need_gib:
+        _scan_resmigazete_archive(target_year, target_hy, prev, pending, need_hmb, need_csgb, need_gib, logger, days_back=7 if is_watchdog else 16)
+
+    # KATMAN 3: Organik gov.tr Arama/RSS Kesfi
+    need_hmb = not all(k in pending for k in ("aylik", "taban", "yan", "kidem_tavani"))
+    need_csgb = "asgari" not in pending
+    need_gib = (target_hy == 1) and ("gv" not in pending)
+
+    if need_csgb:
+        for u in _discover_urls_via_search(f'site:csgb.gov.tr OR site:resmigazete.gov.tr "{target_year}" "asgari ücret"'):
+            try:
+                asg = _parse_asgari_any(_doc_bytes_to_text(http_get_bytes(u, timeout=8), u), target_year, float(prev["asgari"]))
+                if asg:
+                    pending["asgari"] = asg
+                    need_csgb = False
+                    logger.info(f"  [KESIF:ASGARI] {u} -> asgari={asg}")
+                    break
+            except Exception:
+                continue
+
+    if need_gib:
+        for u in _discover_urls_via_search(f'site:gib.gov.tr OR site:resmigazete.gov.tr "{target_year}" "gelir vergisi" tarife'):
+            try:
+                gv = parse_gib_text(_doc_bytes_to_text(http_get_bytes(u, timeout=8), u), target_year, [float(x) for x in prev["gv"]])
+                if gv:
+                    pending["gv"] = gv
+                    need_gib = False
+                    logger.info(f"  [KESIF:GIB] {u} -> gv={gv}")
+                    break
+            except Exception:
+                continue
+
+    if need_hmb:
+        ay_lbl = "ocak" if target_hy == 1 else "temmuz"
+        for u in _discover_urls_via_search(f'site:hmb.gov.tr OR site:resmigazete.gov.tr "{target_year}" "{ay_lbl}" "mali ve sosyal haklar"'):
+            try:
+                res = parse_hmb_text(_doc_bytes_to_text(http_get_bytes(u, timeout=8), u), target_year, target_hy)
+                if res:
+                    pending.update(res)
+                    logger.info(f"  [KESIF:HMB] {u} -> {res}")
+                if all(k in pending for k in ("aylik", "taban", "yan", "kidem_tavani")):
+                    break
+            except Exception:
+                continue
+
+    if not is_watchdog and target_hy == 2 and "asgari" not in pending:
+        pending["asgari"] = float(prev["asgari"])
+        logger.info(f"  [CSGB] H2 icin yeni ara zam bulunmadi; H1 asgari ucreti ({prev['asgari']}) korundu.")
+    if not is_watchdog and target_hy == 2 and "gv" not in pending:
         pending["gv"] = list(prev["gv"])
 
     return pending
 
-
-# ==============================================================================
-# 2. MATEMATIKSEL GUVENLIK KAPILARI VE VERITABANI
-# ==============================================================================
 
 def validate_candidate(cand: dict, prev: dict | None = None) -> tuple[bool, str]:
     try:
@@ -411,6 +655,60 @@ def validate_candidate(cand: dict, prev: dict | None = None) -> tuple[bool, str]
 
     return True, "OK"
 
+
+
+def validate_brut_net_partial(asgari: float, gv: list[float], prev: dict | None = None) -> tuple[bool, str]:
+    try:
+        asg = float(asgari)
+        gvs = [float(x) for x in gv]
+    except Exception as e:
+        return False, f"Tip/alan hatasi: {e}"
+    if asg <= 0:
+        return False, "Asgari ucret pozitif degil"
+    if len(gvs) != 4 or not (0 < gvs[0] < gvs[1] < gvs[2] < gvs[3]):
+        return False, f"GV dilimleri artan sirada degil: {gvs}"
+    if prev is not None:
+        if asg < float(prev["asgari"]) * 0.99 or asg > float(prev["asgari"]) * 1.90:
+            return False, f"Asgari ucret bant disi: {prev['asgari']} -> {asg}"
+        if gvs[0] < float(prev["gv"][0]) * 0.99 or gvs[0] > float(prev["gv"][0]) * 2.50:
+            return False, f"GV1 bant disi: {prev['gv'][0]} -> {gvs[0]}"
+    return True, "OK"
+
+
+def validate_kidem_partial(kidem: float, asgari: float, gv: list[float], prev: dict | None = None) -> tuple[bool, str]:
+    ok, msg = validate_brut_net_partial(asgari, gv, prev)
+    if not ok:
+        return False, msg
+    try:
+        kd = float(kidem)
+    except Exception as e:
+        return False, f"Kidem tip hatasi: {e}"
+    if kd <= 0:
+        return False, "Kidem tavani pozitif degil"
+    if prev is not None:
+        if kd < float(prev["kidem_tavani"]) * 0.99 or kd > float(prev["kidem_tavani"]) * 1.90:
+            return False, f"Kidem tavani bant disi: {prev['kidem_tavani']} -> {kd}"
+    return True, "OK"
+
+
+def validate_memur_partial(aylik: float, taban: float, yan: float, asgari: float, gv: list[float], prev: dict | None = None) -> tuple[bool, str]:
+    ok, msg = validate_brut_net_partial(asgari, gv, prev)
+    if not ok:
+        return False, msg
+    try:
+        ak, tk, yk = float(aylik), float(taban), float(yan)
+    except Exception as e:
+        return False, f"Katsayi tip hatasi: {e}"
+    if min(ak, tk, yk) <= 0:
+        return False, "Pozitif olmayan katsayi"
+    if not (14.5 <= tk / ak <= 18.5):
+        return False, f"Taban/Aylik orani bant disi: {tk / ak:.2f}"
+    if not (0.30 <= yk / ak <= 0.34):
+        return False, f"Yan/Aylik orani bant disi: {yk / ak:.4f}"
+    if prev is not None:
+        if ak < float(prev["aylik"]) * 0.99 or ak > float(prev["aylik"]) * 1.90:
+            return False, f"Aylik katsayi bant disi: {prev['aylik']} -> {ak}"
+    return True, "OK"
 
 def normalize_periods(periods: list[dict]) -> list[dict]:
     by_key = {}
@@ -778,19 +1076,29 @@ def update_kidem(fp: Path, periods: list[dict], logger: logging.Logger) -> bool:
     return True
 
 
-def sync_directory(d: Path, periods: list[dict], logger: logging.Logger) -> int:
+def sync_directory(
+    d: Path,
+    periods: list[dict],
+    logger: logging.Logger,
+    brut_net_periods: list[dict] | None = None,
+    memur_periods: list[dict] | None = None,
+    kidem_periods: list[dict] | None = None,
+) -> int:
     if not d.is_dir():
         return 0
     count = 0
+    bn_p = brut_net_periods if brut_net_periods is not None else periods
+    mm_p = memur_periods if memur_periods is not None else periods
+    kd_p = kidem_periods if kidem_periods is not None else periods
     for fn in ("excelflux-brut-net-maas-hesaplamalari.xlsx", "excelflux-brutten-nete-maas-isveren-maliyeti.xlsx"):
         fp = d / fn
-        if fp.is_file() and update_brut_net(fp, periods, logger):
+        if fp.is_file() and update_brut_net(fp, bn_p, logger):
             count += 1
     fp_m = d / "excelflux-memur-maas-hesaplama.xlsx"
-    if fp_m.is_file() and update_memur(fp_m, periods, logger):
+    if fp_m.is_file() and update_memur(fp_m, mm_p, logger):
         count += 1
     fp_k = d / "excelflux-kidem-ihbar-tazminati.xlsx"
-    if fp_k.is_file() and update_kidem(fp_k, periods, logger):
+    if fp_k.is_file() and update_kidem(fp_k, kd_p, logger):
         count += 1
     return count
 
@@ -853,6 +1161,16 @@ def run_2027_simulation(dirs: list[Path], periods: list[dict], logger: logging.L
         return updated == copied and updated > 0
 
 
+def resolve_target_period(now: datetime.datetime) -> tuple[int, int, str]:
+    if now.month == 12 and now.day >= 20:
+        y, hy = now.year + 1, 1
+    elif now.month == 6 and now.day >= 25:
+        y, hy = now.year, 2
+    else:
+        y, hy = now.year, (1 if now.month <= 6 else 2)
+    return y, hy, f"{y}-H{hy}"
+
+
 def main():
     parser = argparse.ArgumentParser(description=f"ExcelFlux Tam Otomatik Yasal Parametre Guncelleyici {VERSION}")
     parser.add_argument("--simulate-2027", action="store_true", help="Parser + 2027-H1/H2 Excel simulasyonu (/tmp, canliya dokunmaz)")
@@ -872,22 +1190,26 @@ def main():
         sys.exit(0 if ok else 1)
 
     now = datetime.datetime.now()
-    target_year = now.year
-    target_hy = 1 if now.month <= 6 else 2
-    target_key = f"{target_year}-H{target_hy}"
+    target_year, target_hy, target_key = resolve_target_period(now)
 
     existing = {p["donem"]: p for p in periods}
     need_fetch = (target_key not in existing) or bool(existing[target_key].get("is_placeholder", False))
     new_fetched = False
+    brut_net_periods = None
+    memur_periods = None
+    kidem_periods = None
+    partial_active = []
 
-    if not args.no_remote and need_fetch:
-        logger.info(f"Hedef donem ({target_key}) eksik/yer tutucu -> resmi kaynaklar (HMB, CSGB, GIB) taraniyor...")
+    if need_fetch:
         prev = periods[-1]
         if target_key in existing and len(periods) >= 2:
             prev = periods[-2]
         pending = load_pending(PENDING_PATH, target_key)
-        pending = scrape_official_sources(target_year, target_hy, prev, pending, logger)
-        save_pending(PENDING_PATH, pending)
+
+        if not args.no_remote:
+            logger.info(f"Hedef donem ({target_key}) eksik/yer tutucu -> resmi kaynaklar (HMB, CSGB, GIB) taraniyor...")
+            pending = scrape_official_sources(target_year, target_hy, prev, pending, logger)
+            save_pending(PENDING_PATH, pending)
 
         req_keys = ("aylik", "taban", "yan", "kidem_tavani", "asgari", "gv")
         if all(k in pending for k in req_keys):
@@ -910,34 +1232,130 @@ def main():
             if ok:
                 updated_list = [p for p in periods if p["donem"] != target_key] + [cand]
                 periods = normalize_periods(updated_list)
+                save_local_db(db_path, periods)
                 new_fetched = True
-                logger.info(f"RESMI KAYNAK DOGRULANDI ve EKLENDI: {target_key}")
+                logger.info(f"RESMI KAYNAK DOGRULANDI ve EKLENDI (TAM SET): {target_key}")
             else:
                 logger.warning(f"Resmi aday {target_key} guvenlik kapisindan gecemedi ({msg}); canli dosyalar korundu.")
         else:
             missing = [k for k in req_keys if k not in pending]
-            logger.info(f"{target_key} henuz tamamlanmadi (beklenen alanlar: {missing}); sonraki zamanlayici turunda tekrar denenecek.")
+            logger.info(f"{target_key} tam set henuz hazir degil (beklenen: {missing}); kesinlesen moduller bagimsiz kontrol ediliyor...")
 
-        # Ikincil yedek: GitHub JSON daha yeni dogrulanmis donem iceriyorsa al
-        if not new_fetched:
-            gh = fetch_github_periods(logger)
-            if gh and any(p["donem"] == target_key and not p.get("is_placeholder") for p in gh):
-                periods = gh
+            # 1) Bagimsiz BRUT-NET yayini (yalnizca asgari + gv yeterli)
+            if "asgari" in pending and "gv" in pending:
+                ok_bn, msg_bn = validate_brut_net_partial(pending["asgari"], pending["gv"], prev)
+                if ok_bn:
+                    p_bn = dict(prev)
+                    p_bn.update({
+                        "donem": target_key, "yil": target_year, "yariyil": target_hy,
+                        "asgari": pending["asgari"], "gv": pending["gv"], "is_placeholder": False,
+                    })
+                    brut_net_periods = normalize_periods([p for p in periods if p["donem"] != target_key] + [p_bn])
+                    partial_active.append(f"BRUT-NET:{target_key}")
+                    logger.info(f"KISMI OTOMATIK YAYIN AKTIF [BRUT-NET]: {target_key} (asgari={pending['asgari']}, gv={pending['gv']})")
+                else:
+                    logger.warning(f"Kismi BRUT-NET dogrulanamadi ({msg_bn})")
+
+            # 2) Bagimsiz KIDEM yayini (kidem_tavani + asgari + gv)
+            if all(k in pending for k in ("kidem_tavani", "asgari", "gv")):
+                ok_kd, msg_kd = validate_kidem_partial(pending["kidem_tavani"], pending["asgari"], pending["gv"], prev)
+                if ok_kd:
+                    p_kd = dict(prev)
+                    p_kd.update({
+                        "donem": target_key, "yil": target_year, "yariyil": target_hy,
+                        "kidem_tavani": pending["kidem_tavani"], "asgari": pending["asgari"], "gv": pending["gv"],
+                        "is_placeholder": False,
+                    })
+                    kidem_periods = normalize_periods([p for p in periods if p["donem"] != target_key] + [p_kd])
+                    partial_active.append(f"KIDEM:{target_key}")
+                    logger.info(f"KISMI OTOMATIK YAYIN AKTIF [KIDEM]: {target_key} (tavan={pending['kidem_tavani']})")
+                else:
+                    logger.warning(f"Kismi KIDEM dogrulanamadi ({msg_kd})")
+
+            # 3) Bagimsiz MEMUR yayini (aylik + taban + yan + asgari + gv)
+            if all(k in pending for k in ("aylik", "taban", "yan", "asgari", "gv")):
+                ok_mm, msg_mm = validate_memur_partial(pending["aylik"], pending["taban"], pending["yan"], pending["asgari"], pending["gv"], prev)
+                if ok_mm:
+                    p_mm = dict(prev)
+                    p_mm.update({
+                        "donem": target_key, "yil": target_year, "yariyil": target_hy,
+                        "aylik": pending["aylik"], "taban": pending["taban"], "yan": pending["yan"],
+                        "asgari": pending["asgari"], "gv": pending["gv"], "is_placeholder": False,
+                    })
+                    memur_periods = normalize_periods([p for p in periods if p["donem"] != target_key] + [p_mm])
+                    partial_active.append(f"MEMUR:{target_key}")
+                    logger.info(f"KISMI OTOMATIK YAYIN AKTIF [MEMUR]: {target_key}")
+                else:
+                    logger.warning(f"Kismi MEMUR dogrulanamadi ({msg_mm})")
+
+            # Ikincil yedek: GitHub
+            if not args.no_remote and not new_fetched:
+                gh = fetch_github_periods(logger)
+                if gh:
+                    gh_map = {p["donem"]: p for p in gh}
+                    if target_key in gh_map and not gh_map[target_key].get("is_placeholder", False):
+                        ok_g, _ = validate_candidate(gh_map[target_key], prev)
+                        if ok_g:
+                            periods = normalize_periods([p for p in periods if p["donem"] != target_key] + [gh_map[target_key]])
+                            save_local_db(db_path, periods)
+                            brut_net_periods = memur_periods = kidem_periods = None
+                            partial_active.clear()
+                            new_fetched = True
+                            logger.info(f"GITHUB YEDEK KAYNAK DOGRULANDI ve EKLENDI: {target_key}")
+    else:
+        logger.info(f"Hedef donem ({target_key}) veritabaninda mevcut; 365 gun olaganustu degisiklik radari kontrol ediliyor...")
+        if not args.no_remote:
+            cur = dict(existing[target_key])
+            probe_prev = dict(cur)
+            probe_prev["asgari"] = round(float(cur["asgari"]) * 1.015, 2)
+            probe_prev["aylik"] = float(cur["aylik"]) * 1.015
+            probe_prev["kidem_tavani"] = round(float(cur["kidem_tavani"]) * 1.015, 2)
+            probe_prev["gv"] = [round(float(x) * 1.015, 2) for x in cur["gv"]]
+            found = scrape_official_sources(target_year, target_hy, probe_prev, {}, logger, is_watchdog=True)
+            changed_fields = []
+            if "asgari" in found and float(found["asgari"]) > float(cur["asgari"]) * 1.005:
+                ok_a, _ = validate_brut_net_partial(found["asgari"], cur["gv"], cur)
+                if ok_a:
+                    cur["asgari"] = float(found["asgari"])
+                    changed_fields.append(f"asgari={cur['asgari']}")
+            if "gv" in found and float(found["gv"][0]) > float(cur["gv"][0]) * 1.005:
+                ok_g, _ = validate_brut_net_partial(cur["asgari"], found["gv"], cur)
+                if ok_g:
+                    cur["gv"] = [float(x) for x in found["gv"]]
+                    changed_fields.append(f"gv={cur['gv']}")
+            if "kidem_tavani" in found and float(found["kidem_tavani"]) > float(cur["kidem_tavani"]) * 1.005:
+                ok_k, _ = validate_kidem_partial(found["kidem_tavani"], cur["asgari"], cur["gv"], cur)
+                if ok_k:
+                    cur["kidem_tavani"] = float(found["kidem_tavani"])
+                    changed_fields.append(f"kidem={cur['kidem_tavani']}")
+            if all(k in found for k in ("aylik", "taban", "yan")) and float(found["aylik"]) > float(cur["aylik"]) * 1.005:
+                ok_m, _ = validate_memur_partial(found["aylik"], found["taban"], found["yan"], cur["asgari"], cur["gv"], cur)
+                if ok_m:
+                    cur["aylik"] = float(found["aylik"])
+                    cur["taban"] = float(found["taban"])
+                    cur["yan"] = float(found["yan"])
+                    changed_fields.append(f"aylik={cur['aylik']}")
+            if changed_fields:
+                cur["not"] = f"Olaganustu ara guncelleme ({now.strftime('%Y-%m-%d')}): {', '.join(changed_fields)}"
+                periods = normalize_periods([p for p in periods if p["donem"] != target_key] + [cur])
+                save_local_db(db_path, periods)
                 new_fetched = True
-                logger.info(f"GitHub JSON uzerinden {target_key} alindi.")
-    elif not need_fetch:
-        logger.info(f"Hedef donem ({target_key}) veritabaninda zaten mevcut.")
+                logger.info(f"OLAGANUSTU ARA GUNCELLEME TESPIT EDILDI ve UYGULANDI ({target_key}): {changed_fields}")
 
-    save_local_db(db_path, periods)
     total_updated = 0
     for d in dirs:
-        total_updated += sync_directory(d, periods, logger)
+        total_updated += sync_directory(
+            d, periods, logger,
+            brut_net_periods=brut_net_periods,
+            memur_periods=memur_periods,
+            kidem_periods=kidem_periods,
+        )
 
+    part_str = f" | KismiYayin={','.join(partial_active)}" if partial_active else ""
     logger.info(
-        f"PASS yasal-sync {VERSION} | Donem={periods[0]['donem']}..{periods[-1]['donem']} "
-        f"| YeniCekildi={new_fetched} | Guncellenen={total_updated} dosya"
+        f"PASS yasal-sync {VERSION} | Hedef={target_key} | Donem={periods[0]['donem']}..{periods[-1]['donem']}"
+        f" | YeniCekildi={new_fetched}{part_str} | Guncellenen={total_updated} dosya"
     )
-
 
 if __name__ == "__main__":
     main()
