@@ -37,7 +37,7 @@ import urllib.request
 from pathlib import Path
 import openpyxl
 
-VERSION = "v4.5"
+VERSION = "v4.6"
 DB_PATH = Path("/var/lib/excelflux/yasal-parametreler.json")
 PENDING_PATH = Path("/var/lib/excelflux/pending-period.json")
 LOG_PATH = Path("/var/log/excelflux-yasal-sync.log")
@@ -246,35 +246,59 @@ def parse_csgb_text(text: str, target_year: int, prev_asgari: float) -> float | 
     return None
 
 
+def _tr_lower(s: str) -> str:
+    return s.replace("İ", "i").replace("I", "ı").lower().replace("\u0307", "")
+
+
+def _extract_gv_from_block(block: str, prev_gv: list[float]) -> list[float] | None:
+    # "icin 36.000 TL" gibi kumulatif vergi tutarlarini cikar, yalnizca dilim sinirlarini birak
+    cleaned = re.sub(r"i[çc]in\s+[0-9]{1,3}(?:\.[0-9]{3}){1,2}", " ", block, flags=re.I)
+    raw_nums = re.findall(r"\b([0-9]{1,3}(?:\.[0-9]{3}){1,2})\b", cleaned)
+    vals = []
+    for rn in raw_nums:
+        v = parse_tr_number(rn)
+        if v and v >= prev_gv[0] * 0.99 and v <= prev_gv[3] * 2.2:
+            vals.append(int(round(v)))
+    uniq = sorted(set(vals))
+    for g1 in uniq:
+        if not (prev_gv[0] * 0.99 <= g1 <= prev_gv[0] * 1.90):
+            continue
+        g2_cands = [x for x in uniq if prev_gv[1] * 0.99 <= x <= prev_gv[1] * 1.90 and x > g1 * 1.6]
+        g3_cands = [x for x in uniq if prev_gv[2] * 0.99 <= x <= prev_gv[2] * 1.90]
+        g4_cands = [x for x in uniq if prev_gv[3] * 0.99 <= x <= prev_gv[3] * 1.90]
+        if g2_cands and g3_cands and g4_cands:
+            g2, g3, g4 = max(g2_cands), max(g3_cands), max(g4_cands)
+            if g1 < g2 < g3 < g4:
+                return [g1, g2, g3, g4]
+    return None
+
+
 def parse_gib_text(text: str, target_year: int, prev_gv: list[float]) -> list[float] | None:
-    """GIB gelir vergisi tarifesinden ucret gelirleri icin 4 dilim ust sinirini cikarir."""
+    """GIB tarifesi ve Resmi Gazete tebliginden ucret gelirleri icin 4 dilim ust sinirini cikarir."""
     if str(target_year) not in text:
         return None
-    # Hedef yil gecen bolumde %15 / %20 / %27 / %35 / %40 cevresindeki 4 artan tutari bul
-    for m in re.finditer(rf"\b{target_year}\b", text):
-        window = text[m.start(): min(len(text), m.end() + 2500)]
-        if "%15" not in window and "15%" not in window:
+    # 1) Oncelik: % 15 .. % 40 dar tarife blogu (tebligdeki diger madde rakamlariyla karismaz)
+    for m15 in re.finditer(r"(?:%\s*15|\b15\s*%)", text):
+        b_start = max(0, m15.start() - 150)
+        tail = text[m15.start(): min(len(text), m15.start() + 2600)]
+        m40 = re.search(r"(?:%\s*40|\b40\s*%)", tail)
+        if not m40:
             continue
-        raw_nums = re.findall(r"\b([0-9]{1,3}(?:\.[0-9]{3}){1,2})\b", window)
-        vals = []
-        for rn in raw_nums:
-            v = parse_tr_number(rn)
-            if v and v >= prev_gv[0] * 0.99 and v <= prev_gv[3] * 2.2:
-                vals.append(int(round(v)))
-        # Artan 4'lu alt dizi ara (GVK 103 ucret tarifesi oran bantlariyla)
-        uniq = sorted(set(vals))
-        for i in range(len(uniq)):
-            g1 = uniq[i]
-            if not (prev_gv[0] * 0.99 <= g1 <= prev_gv[0] * 1.90):
-                continue
-            g2_cands = [x for x in uniq if prev_gv[1] * 0.99 <= x <= prev_gv[1] * 1.90 and x > g1 * 1.6]
-            g3_cands = [x for x in uniq if prev_gv[2] * 0.99 <= x <= prev_gv[2] * 1.90]
-            g4_cands = [x for x in uniq if prev_gv[3] * 0.99 <= x <= prev_gv[3] * 1.90]
-            if g2_cands and g3_cands and g4_cands:
-                # Ucret 3. dilimi, ucret disi 3. diliminden buyuktur -> max(g3_cands)
-                g2, g3, g4 = max(g2_cands), max(g3_cands), max(g4_cands)
-                if g1 < g2 < g3 < g4:
-                    return [g1, g2, g3, g4]
+        block = text[b_start: m15.start() + m40.end() + 120]
+        ctx = text[max(0, b_start - 1500): m15.start() + m40.end() + 400]
+        if str(target_year) not in ctx:
+            continue
+        res = _extract_gv_from_block(block, prev_gv)
+        if res:
+            return res
+    # 2) Yedek: hedef yil cevresindeki pencere
+    for m in re.finditer(rf"\b{target_year}\b", text):
+        window = text[max(0, m.start() - 200): min(len(text), m.end() + 3000)]
+        if not re.search(r"(?:%\s*15|\b15\s*%)", window):
+            continue
+        res = _extract_gv_from_block(window, prev_gv)
+        if res:
+            return res
     return None
 
 
@@ -372,51 +396,58 @@ def _scan_resmigazete_archive(
         if not (need_hmb or need_csgb or need_gib):
             break
         d = today - datetime.timedelta(days=offset)
-        idx_url = f"https://www.resmigazete.gov.tr/eskiler/{d.year}/{d.month:02d}/{d.strftime('%Y%m%d')}.htm"
-        try:
-            raw = http_get_bytes(idx_url, timeout=6)
-        except Exception:
-            continue
-        html = _decode_tr_bytes(raw)
-        anchors = re.findall(r'<a\b[^>]*href=[\x22\x27]([^\x22\x27]+)[\x22\x27][^>]*>([\s\S]*?)</a>', html, flags=re.I)
-        for href, label_html in anchors:
-            label = re.sub(r"<[^>]+>", " ", label_html)
-            label_low = re.sub(r"\s+", " ", label).strip().lower()
-            full_url = urllib.parse.urljoin(idx_url, href)
+        for suf in ("", "M1", "M2", "M3", "M4", "M5", "M6"):
+            if not (need_hmb or need_csgb or need_gib):
+                break
+            idx_url = f"https://www.resmigazete.gov.tr/eskiler/{d.year}/{d.month:02d}/{d.strftime('%Y%m%d')}{suf}.htm"
+            try:
+                raw = http_get_bytes(idx_url, timeout=6)
+            except Exception:
+                if suf:
+                    break
+                continue
+            html = _decode_tr_bytes(raw)
+            anchors = re.findall(r'<a\b[^>]*href=[\x22\x27]([^\x22\x27]+)[\x22\x27][^>]*>([\s\S]*?)</a>', html, flags=re.I)
+            if not anchors and suf:
+                break
+            for href, label_html in anchors:
+                label = re.sub(r"<[^>]+>", " ", label_html)
+                label_low = _tr_lower(re.sub(r"\s+", " ", label).strip())
+                full_url = urllib.parse.urljoin(idx_url, href)
 
-            if need_csgb and ("asgari" in label_low and ("tespit" in label_low or "ücret" in label_low or "ucret" in label_low)):
-                try:
-                    sub_txt = _doc_bytes_to_text(http_get_bytes(full_url, timeout=8), full_url)
-                    asg = _parse_asgari_any(sub_txt, target_year, float(prev["asgari"]))
-                    if asg:
-                        pending["asgari"] = asg
-                        need_csgb = False
-                        logger.info(f"  [RG-ARSIV:ASGARI] {full_url} -> asgari={asg}")
-                except Exception:
-                    pass
+                if need_csgb and ("asgari" in label_low and ("tespit" in label_low or "ücret" in label_low or "ucret" in label_low)):
+                    try:
+                        sub_txt = _doc_bytes_to_text(http_get_bytes(full_url, timeout=8), full_url)
+                        asg = _parse_asgari_any(sub_txt, target_year, float(prev["asgari"]))
+                        if asg:
+                            pending["asgari"] = asg
+                            need_csgb = False
+                            logger.info(f"  [RG-ARSIV:ASGARI] {full_url} -> asgari={asg}")
+                    except Exception:
+                        pass
 
-            if need_gib and ("gelir vergisi genel tebli" in label_low or ("gelir vergisi" in label_low and "tarife" in label_low)):
-                try:
-                    sub_txt = _doc_bytes_to_text(http_get_bytes(full_url, timeout=8), full_url)
-                    gv = parse_gib_text(sub_txt, target_year, [float(x) for x in prev["gv"]])
-                    if gv:
-                        pending["gv"] = gv
-                        need_gib = False
-                        logger.info(f"  [RG-ARSIV:GIB] {full_url} -> gv={gv}")
-                except Exception:
-                    pass
+                if need_gib and ("gelir vergisi genel tebli" in label_low or ("gelir vergisi" in label_low and "tarife" in label_low)):
+                    try:
+                        sub_txt = _doc_bytes_to_text(http_get_bytes(full_url, timeout=8), full_url)
+                        gv = parse_gib_text(sub_txt, target_year, [float(x) for x in prev["gv"]])
+                        if gv:
+                            pending["gv"] = gv
+                            need_gib = False
+                            logger.info(f"  [RG-ARSIV:GIB] {full_url} -> gv={gv}")
+                    except Exception:
+                        pass
 
-            if need_hmb and ("mali ve sosyal hak" in label_low or "kıdem tazminat" in label_low or "kidem tazminat" in label_low):
-                try:
-                    sub_txt = _doc_bytes_to_text(http_get_bytes(full_url, timeout=8), full_url)
-                    res = parse_hmb_text(sub_txt, target_year, target_hy)
-                    if res:
-                        pending.update(res)
-                        logger.info(f"  [RG-ARSIV:HMB] {full_url} -> {res}")
-                        if all(k in pending for k in ("aylik", "taban", "yan", "kidem_tavani")):
-                            need_hmb = False
-                except Exception:
-                    pass
+                if need_hmb and ("mali ve sosyal hak" in label_low or "kıdem tazminat" in label_low or "kidem tazminat" in label_low):
+                    try:
+                        sub_txt = _doc_bytes_to_text(http_get_bytes(full_url, timeout=8), full_url)
+                        res = parse_hmb_text(sub_txt, target_year, target_hy)
+                        if res:
+                            pending.update(res)
+                            logger.info(f"  [RG-ARSIV:HMB] {full_url} -> {res}")
+                            if all(k in pending for k in ("aylik", "taban", "yan", "kidem_tavani")):
+                                need_hmb = False
+                    except Exception:
+                        pass
 
 
 def scrape_official_sources(target_year: int, target_hy: int, prev: dict, pending: dict, logger: logging.Logger, is_watchdog: bool = False) -> dict:
